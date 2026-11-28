@@ -38,7 +38,7 @@ nlpd = { path = "../nlpd", features = ["parallel"], optional = true }
 piqe = { workspace = true, features = ["std"], optional = true }
 niqe = { workspace = true, features = ["std"], optional = true }
 brisque = { workspace = true, features = ["std"], optional = true }
-zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "80dac328d0b9279413d037c0291477c8df6ae53b", default-features = false, features = ["zencodec"] }
+zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "baf8de873110897830365716ffb5e89967e7b4b1", default-features = false, features = ["zencodec"] }
 zenpng = { git = "https://github.com/imazen/zenpng", rev = "af5d24b89d91efb3db91a632047a0e0c835fe007", optional = true }
 zenwebp = { git = "https://github.com/imazen/zenwebp", rev = "82cd643dbe7950f7a5c69afe8d5bf69652dd4aef", default-features = false, optional = true }
 zenjxl = { git = "https://github.com/imazen/zenjxl", rev = "27a69d531938d1781777fd99ec7d7f74b805abdf", default-features = false, features = ["decode"], optional = true }

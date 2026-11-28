@@ -196,7 +196,7 @@ rgb = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
-zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "7fa068834f8074c2630a352b25f355f7c90751f8", default-features = false }
+zenpsy-api = { git = "https://github.com/imazen/zenpixels", rev = "83217972759fab02ff530fe50203a0c7fc3282f8", default-features = false }
 zenpixels = { version = ">=0.5.0, <0.6.0", default-features = false }
 zenpixels-convert = { version = ">=0.5.0, <0.6.0", default-features = false }
 
@@ -300,34 +300,34 @@ zenquant = { git = "https://github.com/imazen/zenquant", rev = "8ec37ee21f0216cf
 # Pin the converged zenpixels 0.5 / zencodec 0.3 / zenmeta 0.2 cohort to verified
 # GitHub revisions so every workspace crate resolves ONE zenpixels 0.5.0 without
 # mutating sibling `main` checkouts.
-zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "7fa068834f8074c2630a352b25f355f7c90751f8" }
-zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "7fa068834f8074c2630a352b25f355f7c90751f8" }
+zenpixels = { git = "https://github.com/imazen/zenpixels", rev = "83217972759fab02ff530fe50203a0c7fc3282f8" }
+zenpixels-convert = { git = "https://github.com/imazen/zenpixels", rev = "83217972759fab02ff530fe50203a0c7fc3282f8" }
 garb = { git = "https://github.com/imazen/garb", rev = "457ff8b9153e9d675a39dc098052b2ffeb6206fa" }
 linear-srgb = { git = "https://github.com/imazen/linear-srgb", rev = "ae83f19426737635fee3dd16f228681019f52585" }
-zencodec = { git = "https://github.com/imazen/zencodec", rev = "5d4f6c473404c09c95f404543f8a16a1e3cb8477" }
-zenmeta = { git = "https://github.com/imazen/zencodec", rev = "5d4f6c473404c09c95f404543f8a16a1e3cb8477" }
+zencodec = { git = "https://github.com/imazen/zencodec", rev = "9500a8154bbb21a2d71e87019b002bc43a6094f2" }
+zenmeta = { git = "https://github.com/imazen/zencodec", rev = "9500a8154bbb21a2d71e87019b002bc43a6094f2" }
 zensim = { git = "https://github.com/imazen/zensimx", rev = "6da0e710bafafa474b6b63f3cf6a476e43bbe799" }
-fast-ssim2 = { git = "https://github.com/imazen/fast-ssim2", rev = "f6557a5bc51d3161d442c269acd33afabfc4794b" }
+fast-ssim2 = { git = "https://github.com/imazen/fast-ssim2", rev = "1e9fa174ee6a1a417057892922b5720e2c5978a0" }
 zenresize = { git = "https://github.com/imazen/zenresize", rev = "e6c077561dcb426b23d8e7c3da1ca0e12cc13c5f" }
-zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "80dac328d0b9279413d037c0291477c8df6ae53b" }
-zenyuv = { git = "https://github.com/imazen/zenjpeg", rev = "80dac328d0b9279413d037c0291477c8df6ae53b" }
+zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "baf8de873110897830365716ffb5e89967e7b4b1" }
+zenyuv = { git = "https://github.com/imazen/zenjpeg", rev = "baf8de873110897830365716ffb5e89967e7b4b1" }
 zenpng = { git = "https://github.com/imazen/zenpng", rev = "af5d24b89d91efb3db91a632047a0e0c835fe007" }
 zenwebp = { git = "https://github.com/imazen/zenwebp", rev = "82cd643dbe7950f7a5c69afe8d5bf69652dd4aef" }
 zengif = { git = "https://github.com/imazen/zengif", rev = "edbbd1a1a30f15018a41079fcd54683cf875bef9" }
-zenavif = { git = "https://github.com/imazen/zenavif", rev = "8868bc5ebeeed6ba55ec2e94eb8f1c6cb425e7ac" }
-zenavif-serialize = { git = "https://github.com/imazen/zenavif", rev = "8868bc5ebeeed6ba55ec2e94eb8f1c6cb425e7ac" }
+zenavif = { git = "https://github.com/imazen/zenavif", rev = "bc93c79121c81c0ba7f0f65e1ce6f07d07d5942d" }
+zenavif-serialize = { git = "https://github.com/imazen/zenavif", rev = "bc93c79121c81c0ba7f0f65e1ce6f07d07d5942d" }
 ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "76e9aad431e1faf7782b0654857325246b15c28b" }
 ultrahdr-rs = { git = "https://github.com/imazen/ultrahdr", rev = "76e9aad431e1faf7782b0654857325246b15c28b" }
 heic = { git = "https://github.com/imazen/heic", rev = "028c0329a87c22eac3ab9c84db77cc613fab3b66" }
 zenbitmaps = { git = "https://github.com/imazen/zenbitmaps", rev = "e50a9037a3583f18ab7ef45ca5bd086401a35299" }
-zentiff = { git = "https://github.com/imazen/zenextras", rev = "a0f119c35e8443e7b39b8c528f2cc2bb9be2efa8" }
+zentiff = { git = "https://github.com/imazen/zenextras", rev = "3dcbb65672079c5c423b6b55ede127e0b090f4aa" }
 jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "7fdd3ea2839b5a0ccd73dd61c9a99b8fe95857fe" }
 zenjxl = { git = "https://github.com/imazen/zenjxl", rev = "27a69d531938d1781777fd99ec7d7f74b805abdf" }
 zenjxl-decoder = { git = "https://github.com/imazen/zenjxl-decoder", rev = "e1c366b089b29511ef66f1b5af5d9e208dbff5d1" }
 # Remaining non-cohort sibling path patches (pinned in ci/sibling-pins.tsv).
 zenanalyze   = { path = "../zenanalyze" }
 zenflate     = { path = "../zenflate" }
-butteraugli  = { path = "../../butteraugli/butteraugli" }
+butteraugli  = { git = "https://github.com/imazen/butteraugli", rev = "3e2ebb830b9dd28a985f962e5065ad268592c2df" }
 # Phase 8f (2026-05-27): cubecl-* deps moved from [patch.crates-io] git
 # pins to [workspace.dependencies] package aliases at the top of this
 # file. The zenforks-cubecl-* crates.io publication makes the workspace-
