@@ -136,17 +136,18 @@ fn accepts_format(format: &za::InputFormat) -> bool {
         && planes
             .iter()
             .zip(shape)
-            .all(|(d, (role, sub))| d.role == role && d.subsampling == sub && d.components == 1)
+            .all(|(d, (role, sub))| {
+                d.role == role && d.subsampling_divisors() == sub && d.components() == 1
+            })
         && planes
             .iter()
             .all(|d| d.sample == planes[0].sample && d.packing == planes[0].packing)
-        && matches!(
-            (planes[0].sample, planes[0].packing),
-            (
-                SampleType::U8,
-                BitPacking::Full | BitPacking::Lsb { bits: 8 }
-            ) | (SampleType::U16, BitPacking::Lsb { bits: 10 })
-        )
+        && match (planes[0].sample, planes[0].packing) {
+            (SampleType::U8, BitPacking::Full) => true,
+            (SampleType::U8, BitPacking::Lsb { bits }) => bits.get() == 8,
+            (SampleType::U16, BitPacking::Lsb { bits }) => bits.get() == 10,
+            _ => false,
+        }
 }
 
 /// One plane's samples as packed `u16`.
@@ -759,7 +760,7 @@ mod tests {
             .unwrap()
         };
         let mut m = Vmaf::new(ModelVariant::Standard1080p);
-        let ten: za::Image<'_> = planes(BitPacking::Lsb { bits: 10 }).into();
+        let ten: za::Image<'_> = planes(BitPacking::lsb(10).unwrap()).into();
         assert!(m.accepts(&ten.format()));
         let e = m
             .evaluate(ten.clone(), ten, za::EvalOpts::SCORE_ONLY)

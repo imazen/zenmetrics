@@ -861,16 +861,7 @@ fn decode_jxl_to_nits(bytes: &[u8]) -> Result<NitsImage, Err> {
     // pixel descriptor, but this path does not) — gate on either signal.
     let view = output.pixels.as_view();
     let cicp_is_pq = matches!(output.info.cicp, Some((_, 16, _, _)));
-    let desc_is_pq = matches!(
-        view.format().color,
-        zenpixels::ColorSpace::Rgb {
-            transfer: zenpixels::Transfer::Pq,
-            ..
-        } | zenpixels::ColorSpace::Gray {
-            transfer: zenpixels::Transfer::Pq,
-            ..
-        }
-    );
+    let desc_is_pq = view.format().color.transfer() == Some(zenpixels::Transfer::Pq);
     if !cicp_is_pq && !desc_is_pq {
         return Err(format!(
             "HDR decode-back: decoded variant carries no PQ signaling \

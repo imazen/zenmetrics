@@ -956,6 +956,15 @@ pub fn pixel_slice_to_rgb8_with_policy(
                     dst = dst.with_primaries(zenpixels::Primaries::Unknown);
                 }
             }
+            ColorSpace::RgbCustom {
+                ref primaries,
+                transfer: Transfer::Unknown,
+                ..
+            } => {
+                dst = dst
+                    .with_transfer(Transfer::Unknown)
+                    .with_custom_primaries(**primaries);
+            }
             ColorSpace::Gray {
                 transfer: Transfer::Unknown,
                 ..

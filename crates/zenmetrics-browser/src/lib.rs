@@ -872,6 +872,15 @@ pub fn decode_image(bytes: &[u8], filename: &str) -> Result<Vec<u32>, JsError> {
                     dst_fmt = dst_fmt.with_primaries(zenpixels::Primaries::Unknown);
                 }
             }
+            zenpixels::ColorSpace::RgbCustom {
+                ref primaries,
+                transfer: zenpixels::Transfer::Unknown,
+                ..
+            } => {
+                dst_fmt = dst_fmt
+                    .with_transfer(zenpixels::Transfer::Unknown)
+                    .with_custom_primaries(**primaries);
+            }
             zenpixels::ColorSpace::Gray {
                 transfer: zenpixels::Transfer::Unknown,
                 ..

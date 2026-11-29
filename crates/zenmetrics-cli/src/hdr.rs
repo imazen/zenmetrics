@@ -269,16 +269,7 @@ fn decode_pq_jxl_in_basis(path: &Path, common: bool) -> Result<NitsImage, Err> {
     let output = zenjxl::decode(&data, None, &[]).map_err(|e| format!("zenjxl: {e}"))?;
     let view = output.pixels.as_view();
     let cicp_is_pq = matches!(output.info.cicp, Some((_, 16, _, _)));
-    let desc_is_pq = matches!(
-        view.format().color,
-        zenpixels::ColorSpace::Rgb {
-            transfer: zenpixels::Transfer::Pq,
-            ..
-        } | zenpixels::ColorSpace::Gray {
-            transfer: zenpixels::Transfer::Pq,
-            ..
-        }
-    );
+    let desc_is_pq = view.format().color.transfer() == Some(zenpixels::Transfer::Pq);
     if !cicp_is_pq && !desc_is_pq {
         return Err(format!(
             "HDR JXL decode: variant carries no PQ signaling (info.cicp={:?}, \

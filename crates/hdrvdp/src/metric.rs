@@ -735,7 +735,12 @@ impl za::Metric for HdrVdp {
                     && *range == zenpixels::SignalRange::Full
             }
             zenpixels::ColorSpace::Rgb {
-                primaries: p,
+                transfer: t,
+                range,
+                alpha: zenpixels::AlphaMode::None,
+                ..
+            }
+            | zenpixels::ColorSpace::RgbCustom {
                 transfer: t,
                 range,
                 alpha: zenpixels::AlphaMode::None,
@@ -743,7 +748,7 @@ impl za::Metric for HdrVdp {
             } => {
                 order == zenpixels::ChannelOrder::Rgb
                     && *t == transfer
-                    && primaries.is_none_or(|want| *p == want)
+                    && primaries.is_none_or(|want| d.color.primaries() == Some(want))
                     && *range == zenpixels::SignalRange::Full
             }
             _ => false,

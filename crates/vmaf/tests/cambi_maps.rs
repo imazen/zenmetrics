@@ -42,7 +42,7 @@ fn plane10(d: &[u8], w: usize, h: usize, role: PlaneRole, sub: (u8, u8)) -> Plan
         w * 2,
         PlaneFormat::new(role, SampleType::U16)
             .with_subsampling(sub.0, sub.1)
-            .with_packing(BitPacking::Lsb { bits: 10 }),
+            .with_packing(BitPacking::lsb(10).unwrap()),
     )
     .unwrap()
 }

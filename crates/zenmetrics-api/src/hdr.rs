@@ -700,11 +700,7 @@ fn convert_slice_linear_f32(
 /// Extract the transfer curve from a `PixelFormat`'s color space.
 #[cfg(feature = "pixels")]
 fn format_transfer(f: &zenpixels::PixelFormat) -> zenpixels::Transfer {
-    match &f.color {
-        zenpixels::ColorSpace::Rgb { transfer, .. }
-        | zenpixels::ColorSpace::Gray { transfer, .. } => *transfer,
-        _ => zenpixels::Transfer::Unknown,
-    }
+    f.color.transfer().unwrap_or(zenpixels::Transfer::Unknown)
 }
 
 /// Convert a view to packed sRGB8 (validating dims) for the native SDR path.

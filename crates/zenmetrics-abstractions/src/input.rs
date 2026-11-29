@@ -172,7 +172,7 @@ impl PlanarFormat {
 
     /// Standard 10-bit-in-U16 (LSB-aligned) YCbCr 4:2:0 plane specifications.
     pub fn ycbcr_420_u10() -> Self {
-        let pack = BitPacking::Lsb { bits: 10 };
+        let pack = BitPacking::lsb(10).expect("nonzero bit depth");
         Self {
             planes: alloc::vec![
                 PlaneFormat::new(PlaneRole::Y, SampleType::U16).with_packing(pack),

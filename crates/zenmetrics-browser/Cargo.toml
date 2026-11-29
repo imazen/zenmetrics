@@ -38,10 +38,10 @@ nlpd = { path = "../nlpd", features = ["parallel"], optional = true }
 piqe = { workspace = true, features = ["std"], optional = true }
 niqe = { workspace = true, features = ["std"], optional = true }
 brisque = { workspace = true, features = ["std"], optional = true }
-zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "baf8de873110897830365716ffb5e89967e7b4b1", default-features = false, features = ["zencodec"] }
-zenpng = { git = "https://github.com/imazen/zenpng", rev = "af5d24b89d91efb3db91a632047a0e0c835fe007", optional = true }
-zenwebp = { git = "https://github.com/imazen/zenwebp", rev = "82cd643dbe7950f7a5c69afe8d5bf69652dd4aef", default-features = false, optional = true }
-zenjxl = { git = "https://github.com/imazen/zenjxl", rev = "27a69d531938d1781777fd99ec7d7f74b805abdf", default-features = false, features = ["decode"], optional = true }
+zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "0a5fdaded0b050392d1096b6116938daa28dbe4b", default-features = false, features = ["zencodec"] }
+zenpng = { git = "https://github.com/imazen/zenpng", rev = "a25ffa82da11610e86c869529fed3c12cc9ec613", optional = true }
+zenwebp = { git = "https://github.com/imazen/zenwebp", rev = "7283b85b428e47390ab46f28a58c1fafa9e0c43d", default-features = false, optional = true }
+zenjxl = { git = "https://github.com/imazen/zenjxl", rev = "27e4a04f7ace5209a4758ca6436f4cde650b453d", default-features = false, features = ["decode"], optional = true }
 zenpixels = { workspace = true, features = ["std"] }
 zenpixels-convert = { workspace = true, features = ["std", "hdr-transfers"] }
 enough = "0.4.5"
@@ -103,7 +103,7 @@ imgref = { workspace = true }
 # The browser_oracle example pins zensim's dispatch tier; this must be the
 # registry archmage copy zensim links (currently 0.9.33), or the disable has no effect.
 archmage-zensim = { package = "archmage", version = ">=0.9.30, <0.10" }
-jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "7fdd3ea2839b5a0ccd73dd61c9a99b8fe95857fe", default-features = false }
+jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "cbd935b5629a95fa68bbaec66613d8f604863b15", default-features = false }
 # nn_oracle scores the learned metrics natively on the rten engine.
 zenmetrics-nn = { path = "../zenmetrics-nn" }
 
