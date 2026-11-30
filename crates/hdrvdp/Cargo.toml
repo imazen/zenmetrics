@@ -30,7 +30,7 @@ parallel = ["dep:rayon"]
 archmage = { workspace = true }
 magetypes = { workspace = true }
 zenmetrics-abstractions = { path = "../zenmetrics-abstractions" }
-zenpixels = { version = ">=0.2.11, <0.4.0", default-features = false, features = ["std"] }
+zenpixels = { workspace = true, features = ["std"] }
 rayon = { version = "1.10", optional = true }
 
 [dev-dependencies]
@@ -44,7 +44,7 @@ zenbench = "0.1.7"
 # repo policy). `enough` must come from crates.io — zenpng's own manifest
 # requests the crates-io copy, and a second source would make its `Stop`
 # trait a different type.
-zenpng = { git = "https://github.com/imazen/zenpng", branch = "main" }
+zenpng = { git = "https://github.com/imazen/zenpng", rev = "d00977dd5d3cfe275dee3656404229972783e99d" }
 enough = "0.4.2"
 rgb = { workspace = true }
 

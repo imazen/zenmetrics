@@ -1,7 +1,7 @@
 //! External Cool-Chic WD goldens, five KonJND-normalized columns. Caller
 //! explicitly supplies models, ladder and engine via `nn-wd-parity`.
 use std::path::{Path, PathBuf};
-use zenmetrics_abstractions::zenpixels::{PixelDescriptor, PixelSlice};
+use zenmetrics_abstractions::zenpixels::{PixelView, formats};
 use zenmetrics_abstractions::{EvalOpts, Image, Metric};
 use zenmetrics_nn::{Engine, WassersteinDistortion};
 fn env(name: &str) -> PathBuf {
@@ -23,20 +23,18 @@ fn load(path: &Path) -> (Vec<u8>, usize, usize) {
         &enough::Unstoppable,
     )
     .unwrap();
-    let s = decoded.pixels.as_slice();
-    assert_eq!(s.descriptor().bytes_per_pixel(), 3);
-    let (w, h) = (s.width() as usize, s.rows() as usize);
+    let s = decoded.pixels.as_view();
+    assert_eq!(s.format().layout().bytes_per_pixel(), 3);
+    let (w, h) = (s.width() as usize, s.height() as usize);
     let bytes = s.as_strided_bytes();
     let mut out = Vec::new();
     for y in 0..h {
-        out.extend_from_slice(&bytes[y * s.stride()..y * s.stride() + 3 * w]);
+        out.extend_from_slice(&bytes[y * s.stride_bytes()..y * s.stride_bytes() + 3 * w]);
     }
     (out, w, h)
 }
 fn image(px: &[u8], w: usize, h: usize, stride: usize) -> Image<'_> {
-    Image::from(
-        PixelSlice::new(px, w as u32, h as u32, stride, PixelDescriptor::RGB8_SRGB).unwrap(),
-    )
+    Image::from(PixelView::new(px, w as u32, h as u32, stride, &formats::RGB8_SRGB).unwrap())
 }
 fn jnd(column: &str) -> f64 {
     include_str!("../models/jnd_scale.tsv")

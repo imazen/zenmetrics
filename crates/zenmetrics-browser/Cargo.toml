@@ -15,7 +15,7 @@ butteraugli = { workspace = true }
 dssim-core = { workspace = true }
 rgb = { workspace = true }
 clap = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
 bytemuck = { workspace = true }
 cvvdp = { workspace = true, features = ["std", "parallel"] }
 iwssim = { workspace = true, features = ["std", "parallel"] }
@@ -26,7 +26,7 @@ zenmetrics-abstractions = { path = "../zenmetrics-abstractions", default-feature
 # SSIMULACRA2's native spatial terms (`compute_ssimulacra2_maps`) for the
 # unified-surface adapter in `src/ssim2_map.rs`; the scalar route stays on
 # zenmetrics-api's `cpu-ssim2`.
-fast-ssim2 = { path = "../../../fast-ssim2/fast-ssim2", default-features = false }
+fast-ssim2 = { workspace = true }
 fsim = { workspace = true, features = ["std", "parallel"], optional = true }
 vsi = { workspace = true, features = ["std", "parallel"], optional = true }
 msssim = { workspace = true, features = ["std", "parallel"], optional = true }
@@ -38,12 +38,12 @@ nlpd = { path = "../nlpd", features = ["parallel"], optional = true }
 piqe = { workspace = true, features = ["std"], optional = true }
 niqe = { workspace = true, features = ["std"], optional = true }
 brisque = { workspace = true, features = ["std"], optional = true }
-zenjpeg = { path = "../../../zenjpeg/zenjpeg", default-features = false, features = ["zencodec"] }
-zenpng = { path = "../../../zenpng", optional = true }
-zenwebp = { path = "../../../zenwebp", default-features = false, optional = true }
-zenjxl = { path = "../../../zenjxl", default-features = false, features = ["decode"], optional = true }
-zenpixels = { version = ">=0.2.16, <0.4.0" }
-zenpixels-convert = { version = ">=0.2.16, <0.4.0", features = ["hdr-experimental"] }
+zenjpeg = { git = "https://github.com/imazen/zenjpeg", rev = "df1fc273ed0a00ed71bb5b7ba69003202694200a", default-features = false, features = ["zencodec"] }
+zenpng = { git = "https://github.com/imazen/zenpng", rev = "d00977dd5d3cfe275dee3656404229972783e99d", optional = true }
+zenwebp = { git = "https://github.com/imazen/zenwebp", rev = "c73096f84045ba4eae6dcf45daaad223d2386d32", default-features = false, optional = true }
+zenjxl = { git = "https://github.com/imazen/zenjxl", rev = "5b5f6e813fb3062660eacc24a915110c45b1636e", default-features = false, features = ["decode"], optional = true }
+zenpixels = { workspace = true, features = ["std"] }
+zenpixels-convert = { workspace = true, features = ["std", "hdr-transfers"] }
 enough = "0.4.5"
 how-far = "0.1.0"
 zensim = { workspace = true, features = ["training", "feature-regime-v2", "custom-profiles", "deprecated-profiles", "candidate-profiles"] }
@@ -101,9 +101,9 @@ workspace = true
 [dev-dependencies]
 imgref = { workspace = true }
 # The browser_oracle example pins zensim's dispatch tier; this must be the
-# archmage copy zensim links (registry 0.9.30), or the disable has no effect.
-archmage-zensim = { package = "archmage", version = "=0.9.30" }
-jxl-encoder = { path = "../../../jxl-encoder/jxl-encoder", default-features = false }
+# registry archmage copy zensim links (currently 0.9.33), or the disable has no effect.
+archmage-zensim = { package = "archmage", version = ">=0.9.30, <0.10" }
+jxl-encoder = { git = "https://github.com/imazen/jxl-encoder", rev = "8d61688b2eb5166834732661e77d21e5fed9524d", default-features = false }
 # nn_oracle scores the learned metrics natively on the rten engine.
 zenmetrics-nn = { path = "../zenmetrics-nn" }
 

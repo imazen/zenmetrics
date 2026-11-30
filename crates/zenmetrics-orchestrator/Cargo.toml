@@ -29,6 +29,9 @@ publish = false
 # `cpu-*` features) explicitly.
 default = []
 
+# Backend-neutral typed IQA execution; does not enable the GPU umbrella.
+psy = ["dep:zenpsy-api"]
+
 # Phase 2 bench runner. Pulls in zenmetrics-api (umbrella) + cvvdp-gpu
 # (direct, for the StripPair backend that the umbrella doesn't surface).
 # Default ships the CUDA backend — Phase 6 will widen this to WGPU/HIP.
@@ -78,6 +81,7 @@ cpu-iwssim = ["bench", "dep:iwssim"]
 cpu-all = ["cpu-cvvdp", "cpu-ssim2", "cpu-dssim", "cpu-butter", "cpu-zensim", "cpu-iwssim"]
 
 [dependencies]
+zenpsy-api = { workspace = true, optional = true }
 thiserror = { workspace = true }
 serde = { workspace = true }
 # Phase 7.6 Layer 4 — observable VRAM budget at instance swap. The
@@ -110,13 +114,9 @@ rayon = { version = "1.12.0", optional = true }
 # `-gpu` crates already use for parity tests).
 cvvdp = { workspace = true, optional = true, features = ["avx512"] }
 # Phase 8h (2026-05-27): replaced upstream `ssimulacra2` 0.5 with
-# Imazen's SIMD-accelerated `fast-ssim2`. fast-ssim2 0.8 is on crates.io
-# and pulled at version-level (no workspace pin yet — only this crate
-# depends on it directly). The `imgref` feature wires up the
-# `ImgRef<[u8; 3]> -> LinearRgbImage` adapter so we don't have to
-# manually transcode sRGB-u8 bytes ourselves like the prior `ssimulacra2`
-# path did. See `docs/CPU_BACKENDS.md` for the rationale.
-fast-ssim2 = { version = "0.8.1", optional = true, features = ["imgref"] }
+# Imazen's SIMD-accelerated `fast-ssim2`. Uses the workspace cohort pin
+# (zenpixels 0.5) so only one fast-ssim2 / zenpixels resolves across the repo.
+fast-ssim2 = { workspace = true, optional = true, features = ["imgref"] }
 dssim-core = { workspace = true, optional = true }
 butteraugli = { workspace = true, optional = true }
 zensim = { workspace = true, optional = true }
@@ -161,6 +161,11 @@ dirs = "7.0.0"
 # target section.
 [dev-dependencies]
 tempfile = "3"
+cvvdp = { workspace = true, features = ["std"] }
+gmsd = { workspace = true, features = ["std"] }
+piqe = { workspace = true, features = ["std"] }
+vmaf = { workspace = true }
+zenmetrics-abstractions = { path = "../zenmetrics-abstractions" }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 raw-cpuid = "11.6.0"
