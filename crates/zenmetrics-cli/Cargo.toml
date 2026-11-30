@@ -496,24 +496,24 @@ zenmetrics-math = { path = "../zenmetrics-math", features = ["std"] }
 # cleanup; ../../../zenavif is the source of truth — it's at zenavif
 # main (31a9b54), which keeps `pub mod expert` + the `__expert` feature
 # (the speed6 branch that lacked both is no longer the ../zenavif checkout).
-zenpng       = { git = "https://github.com/imazen/zenpng", rev = "a25ffa82da11610e86c869529fed3c12cc9ec613", optional = true }
-zenjpeg      = { git = "https://github.com/imazen/zenjpeg", rev = "0a5fdaded0b050392d1096b6116938daa28dbe4b", default-features = false, optional = true }
+zenpng       = { git = "https://github.com/imazen/zenpng", rev = "d00977dd5d3cfe275dee3656404229972783e99d", optional = true }
+zenjpeg      = { git = "https://github.com/imazen/zenjpeg", rev = "df1fc273ed0a00ed71bb5b7ba69003202694200a", default-features = false, optional = true }
 # JPEG AI (learned codec) — pinned git rev so CI resolves it without a sibling
 # checkout (crates.io-only deps, no submodules). Bump the rev to pick up
 # upstream movement.
 zenjpegai    = { git = "https://github.com/imazen/zenjpegai", rev = "9b0b052beefbf571ba3c4b5ca53aeb333c508b6d", optional = true }
-zenwebp      = { git = "https://github.com/imazen/zenwebp", rev = "7283b85b428e47390ab46f28a58c1fafa9e0c43d", optional = true }
-zenavif      = { git = "https://github.com/imazen/zenavif", rev = "3d612bb60a2716d4ec74ce1ad5ca3c6fa807a3bd", optional = true }
-zenavif-parse = { git = "https://github.com/imazen/zenavif", rev = "3d612bb60a2716d4ec74ce1ad5ca3c6fa807a3bd", optional = true }
-zenjxl       = { git = "https://github.com/imazen/zenjxl", rev = "27e4a04f7ace5209a4758ca6436f4cde650b453d", optional = true }
-zengif       = { git = "https://github.com/imazen/zengif", rev = "114917c045384af7a79427f5c01b2b2ad9b85114", default-features = false, optional = true, features = ["std", "zenquant"] }
-zentiff      = { git = "https://github.com/imazen/zenextras", rev = "8f9504a5fb4dc4b2bc0bc43a6a4cd12de66b88fa", default-features = false, optional = true, features = ["std", "lzw", "deflate"] }
-zenbitmaps   = { git = "https://github.com/imazen/zenbitmaps", rev = "0fb0fc3c0986c7b6d444f19c4cddda233ad4ddeb", default-features = false, optional = true, features = ["std", "bmp"] }
+zenwebp      = { git = "https://github.com/imazen/zenwebp", rev = "c73096f84045ba4eae6dcf45daaad223d2386d32", optional = true }
+zenavif      = { git = "https://github.com/imazen/zenavif", rev = "c75b8e637cd59fcb28aa032340ca1c34301f64bf", optional = true }
+zenavif-parse = { git = "https://github.com/imazen/zenavif", rev = "c75b8e637cd59fcb28aa032340ca1c34301f64bf", optional = true }
+zenjxl       = { git = "https://github.com/imazen/zenjxl", rev = "5b5f6e813fb3062660eacc24a915110c45b1636e", optional = true }
+zengif       = { git = "https://github.com/imazen/zengif", rev = "fc05845e1d8de31fd0bd49ab60f5d5649d2f9684", default-features = false, optional = true, features = ["std", "zenquant"] }
+zentiff      = { git = "https://github.com/imazen/zenextras", rev = "ac18824e4ef795ae5aa692ee87a28b817c9ed937", default-features = false, optional = true, features = ["std", "lzw", "deflate"] }
+zenbitmaps   = { git = "https://github.com/imazen/zenbitmaps", rev = "6a600f33d1e47b80762f0ae522f6a13cd8f74c06", default-features = false, optional = true, features = ["std", "bmp"] }
 # HDR decoders (gated by the `hdr` feature): Ultra HDR JPEG + gain-map HEIC →
 # absolute-luminance; image provides the EXR reader.
-ultrahdr-rs  = { git = "https://github.com/imazen/ultrahdr", rev = "67aba184d7bd672649b8e8536e1bfc9920796f6b", optional = true }
-ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "67aba184d7bd672649b8e8536e1bfc9920796f6b", optional = true }
-heic         = { git = "https://github.com/imazen/heic", rev = "7098be56fe43e249b178dad671368261281a171e", optional = true, features = ["backend-rust"] }
+ultrahdr-rs  = { git = "https://github.com/imazen/ultrahdr", rev = "631855c61db6e84e8cb574644f8fe265e8632b25", optional = true }
+ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "631855c61db6e84e8cb574644f8fe265e8632b25", optional = true }
+heic         = { git = "https://github.com/imazen/heic", rev = "29db81d943332d836d04c5d56384af4632dd8dcb", optional = true, features = ["backend-rust"] }
 # zenav1-svt (lib name `svtav1`): the byte-gated pure-Rust SVT-AV1 port —
 # still-picture 10-bit 4:2:0 CQP for the HDR corpus's `zenav1-svt` arm
 # (`hdr-svt` feature). Git-only crate (not on crates.io); path dep like the
@@ -531,7 +531,7 @@ aom-sys-ref = { package = "zenav1-aom-sys-ref", path = "../../../zenav1-aom/crat
 aom-dsp     = { package = "zenav1-aom-dsp",     path = "../../../zenav1-aom/crates/aom-dsp",     optional = true }
 # zenyuv (zenjpeg workspace member): THE RGB->YCbCr 4:2:0 owner for the aom-rs arm
 # (BT.601 full range — the same convention zenavif's svt-rs backend codes).
-zenyuv      = { git = "https://github.com/imazen/zenjpeg", rev = "0a5fdaded0b050392d1096b6116938daa28dbe4b", optional = true }
+zenyuv      = { git = "https://github.com/imazen/zenjpeg", rev = "df1fc273ed0a00ed71bb5b7ba69003202694200a", optional = true }
 image        = { version = "0.25",                optional = true, default-features = false, features = ["exr"] }
 bytemuck     = { workspace = true,                optional = true }
 # In-process pooled S3/R2 client for the jobexec fetch path — replaces the
@@ -544,7 +544,7 @@ bytes        = { version = "1", optional = true }
 
 # Direct jxl-encoder dep with the loop features that the zenjxl wrapper does
 # not surface. Pinned to the converged zenpixels 0.5 cohort revision.
-jxl-encoder  = { git = "https://github.com/imazen/jxl-encoder", rev = "cbd935b5629a95fa68bbaec66613d8f604863b15", optional = true, default-features = false, features = [
+jxl-encoder  = { git = "https://github.com/imazen/jxl-encoder", rev = "8d61688b2eb5166834732661e77d21e5fed9524d", optional = true, default-features = false, features = [
     "std",
     "parallel",
     "butteraugli-loop",

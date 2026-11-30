@@ -133,16 +133,13 @@ fn accepts_format(format: &za::InputFormat) -> bool {
         (PlaneRole::Cr, (2, 2)),
     ];
     planes.len() == 3
+        && planes.iter().zip(shape).all(|(d, (role, sub))| {
+            d.role() == role && d.subsampling_divisors() == sub && d.components() == 1
+        })
         && planes
             .iter()
-            .zip(shape)
-            .all(|(d, (role, sub))| {
-                d.role == role && d.subsampling_divisors() == sub && d.components() == 1
-            })
-        && planes
-            .iter()
-            .all(|d| d.sample == planes[0].sample && d.packing == planes[0].packing)
-        && match (planes[0].sample, planes[0].packing) {
+            .all(|d| d.sample() == planes[0].sample() && d.packing() == planes[0].packing())
+        && match (planes[0].sample(), planes[0].packing()) {
             (SampleType::U8, BitPacking::Full) => true,
             (SampleType::U8, BitPacking::Lsb { bits }) => bits.get() == 8,
             (SampleType::U16, BitPacking::Lsb { bits }) => bits.get() == 10,
@@ -156,7 +153,7 @@ fn plane_u16(s: &PlaneView<'_>) -> Vec<u16> {
     let mut out = Vec::with_capacity(w * h);
     for y in 0..h as u32 {
         let row = s.row(y);
-        match s.format().sample {
+        match s.format().sample() {
             SampleType::U8 => out.extend(row[..w].iter().map(|&v| u16::from(v))),
             _ => out.extend(
                 row[..w * 2]
@@ -202,7 +199,7 @@ fn frame(img: &za::Image<'_>) -> za::MetricResult<(Frame, (u32, u32, u8))> {
         return za::fail(za::MetricError::new(za::ErrorKind::Internal).with_metric("vmaf"));
     };
     let s = p.planes();
-    let bits = match s[0].format().sample {
+    let bits = match s[0].format().sample() {
         SampleType::U8 => 8,
         _ => 10,
     };

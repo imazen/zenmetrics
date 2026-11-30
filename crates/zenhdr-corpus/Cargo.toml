@@ -10,9 +10,9 @@ name = "hdr-decode"
 path = "src/main.rs"
 
 [dependencies]
-ultrahdr-rs = { git = "https://github.com/imazen/ultrahdr", rev = "67aba184d7bd672649b8e8536e1bfc9920796f6b" }
-ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "67aba184d7bd672649b8e8536e1bfc9920796f6b" }
-heic = { git = "https://github.com/imazen/heic", rev = "7098be56fe43e249b178dad671368261281a171e", features = ["backend-rust"] }
+ultrahdr-rs = { git = "https://github.com/imazen/ultrahdr", rev = "631855c61db6e84e8cb574644f8fe265e8632b25" }
+ultrahdr-core = { git = "https://github.com/imazen/ultrahdr", rev = "631855c61db6e84e8cb574644f8fe265e8632b25" }
+heic = { git = "https://github.com/imazen/heic", rev = "29db81d943332d836d04c5d56384af4632dd8dcb", features = ["backend-rust"] }
 enough = "0.4.2"
 bytemuck = "1"
 image = { version = "0.25", features = ["exr"] }

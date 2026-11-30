@@ -36,7 +36,7 @@ fn load_rgb8(path: &str) -> (Vec<u8>, usize, usize, usize) {
     .unwrap_or_else(|e| panic!("{path}: {e}"));
     let s = out.pixels.as_view();
     assert_eq!(
-        s.format().layout.bytes_per_pixel(),
+        s.format().layout().bytes_per_pixel(),
         3,
         "RGB8 required: {path}"
     );

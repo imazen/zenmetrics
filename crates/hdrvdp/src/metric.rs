@@ -670,7 +670,7 @@ impl HdrVdp {
 /// Widen a strided f32 view to packed f64 without reinterpreting casts.
 fn widen_f32(s: &zenpixels::PixelView<'_>) -> Vec<f64> {
     let (w, h) = (s.width() as usize, s.height() as usize);
-    let ch = s.format().layout.order.channels();
+    let ch = s.format().layout().order().channels();
     let bytes = s.as_strided_bytes();
     let stride = s.stride_bytes();
     let mut out = Vec::with_capacity(w * h * ch);
@@ -717,13 +717,13 @@ impl za::Metric for HdrVdp {
         else {
             return false;
         };
-        if d.layout.sample != zenpixels::SampleType::F32
-            || d.layout.order != order
-            || d.layout.packing != zenpixels::BitPacking::Full
+        if d.layout().sample() != zenpixels::SampleType::F32
+            || d.layout().order() != order
+            || d.layout().packing() != zenpixels::BitPacking::Full
         {
             return false;
         }
-        match &d.color {
+        match &d.color() {
             zenpixels::ColorSpace::Gray {
                 transfer: t,
                 range,
@@ -748,7 +748,7 @@ impl za::Metric for HdrVdp {
             } => {
                 order == zenpixels::ChannelOrder::Rgb
                     && *t == transfer
-                    && primaries.is_none_or(|want| d.color.primaries() == Some(want))
+                    && primaries.is_none_or(|want| d.color().primaries() == Some(want))
                     && *range == zenpixels::SignalRange::Full
             }
             _ => false,

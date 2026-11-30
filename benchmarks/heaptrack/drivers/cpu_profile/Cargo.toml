@@ -44,7 +44,7 @@ magetypes.workspace = true
 zenmetrics-math = { path = "../../../../crates/zenmetrics-math", features = ["std"] }
 sha2 = "0.11.0"
 nlpd = { path = "../../../../crates/nlpd", optional = true, features = ["parallel", "avx512"] }
-zenresize = { git = "https://github.com/imazen/zenresize", rev = "e6c077561dcb426b23d8e7c3da1ca0e12cc13c5f", optional = true }
+zenresize = { git = "https://github.com/imazen/zenresize", rev = "13dd36ad56348f72a00d966cec98428cc4b27854", optional = true }
 zenmetrics-abstractions = { path = "../../../../crates/zenmetrics-abstractions", optional = true }
 cubecl = { workspace = true, optional = true }
 cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "fallback-dynamic-loading", "cuda-version-from-build-system", "fallback-latest"], optional = true }

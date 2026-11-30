@@ -31,7 +31,7 @@ fn load_rgb8(path: &Path) -> (Vec<u8>, usize, usize) {
     let s = out.pixels.as_view();
     let (w, h) = (s.width() as usize, s.height() as usize);
     assert_eq!(
-        s.format().layout.bytes_per_pixel(),
+        s.format().layout().bytes_per_pixel(),
         3,
         "{}: expected RGB8",
         path.display()

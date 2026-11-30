@@ -853,31 +853,31 @@ pub fn decode_image(bytes: &[u8], filename: &str) -> Result<Vec<u32>, JsError> {
     #[allow(dead_code)]
     fn rgba(buffer: &zenpixels::PixelBuf) -> Result<(Vec<u8>, u32, u32), String> {
         let pixels = buffer.as_view();
-        if pixels.format().color.is_hdr() {
+        if pixels.format().color().is_hdr() {
             return Err("HDR input requires an absolute-nits scoring path".into());
         }
         let (w, h) = (pixels.width(), pixels.height());
-        let mut dst_fmt = zenpixels::formats::RGBA8_SRGB.clone();
-        match pixels.format().color {
+        let mut color = zenpixels::ColorSpace::SRGB_ALPHA;
+        match pixels.format().color() {
             zenpixels::ColorSpace::Rgb {
                 primaries,
                 transfer,
                 ..
             } => {
-                if transfer == zenpixels::Transfer::Unknown {
-                    dst_fmt = dst_fmt
+                if *transfer == zenpixels::Transfer::Unknown {
+                    color = color
                         .with_transfer(zenpixels::Transfer::Unknown)
-                        .with_primaries(primaries);
-                } else if primaries == zenpixels::Primaries::Unknown {
-                    dst_fmt = dst_fmt.with_primaries(zenpixels::Primaries::Unknown);
+                        .with_primaries(*primaries);
+                } else if *primaries == zenpixels::Primaries::Unknown {
+                    color = color.with_primaries(zenpixels::Primaries::Unknown);
                 }
             }
             zenpixels::ColorSpace::RgbCustom {
-                ref primaries,
+                primaries,
                 transfer: zenpixels::Transfer::Unknown,
                 ..
             } => {
-                dst_fmt = dst_fmt
+                color = color
                     .with_transfer(zenpixels::Transfer::Unknown)
                     .with_custom_primaries(**primaries);
             }
@@ -885,10 +885,12 @@ pub fn decode_image(bytes: &[u8], filename: &str) -> Result<Vec<u32>, JsError> {
                 transfer: zenpixels::Transfer::Unknown,
                 ..
             } => {
-                dst_fmt = dst_fmt.with_transfer(zenpixels::Transfer::Unknown);
+                color = color.with_transfer(zenpixels::Transfer::Unknown);
             }
             _ => {}
         }
+        let dst_fmt = zenpixels::PixelFormat::new(zenpixels::SampleLayout::RGBA8, color)
+            .map_err(|e| e.to_string())?;
         let converted = zenpixels_convert::convert_to_buf(
             &pixels,
             &dst_fmt,

@@ -29,7 +29,7 @@ fn load(path: &str) -> (Vec<u8>, u32, u32) {
     .unwrap_or_else(|e| panic!("{path}: {e}"));
     let s = out.pixels.as_view();
     assert_eq!(
-        s.format().layout.bytes_per_pixel(),
+        s.format().layout().bytes_per_pixel(),
         3,
         "{path}: expected RGB8"
     );

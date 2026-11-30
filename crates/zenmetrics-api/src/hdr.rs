@@ -667,7 +667,7 @@ fn convert_slice(
     let plan = RowPlan::build(s.format(), target, policy, None).map_err(|e| e.decompose().0)?;
     let w = s.width();
     let h = s.height();
-    let row_bytes = (w as usize) * target.layout.bytes_per_pixel();
+    let row_bytes = (w as usize) * target.layout().bytes_per_pixel();
     let mut out = vec![0u8; row_bytes * (h as usize)];
     for y in 0..h {
         let src_row = s.row(y);
@@ -700,7 +700,7 @@ fn convert_slice_linear_f32(
 /// Extract the transfer curve from a `PixelFormat`'s color space.
 #[cfg(feature = "pixels")]
 fn format_transfer(f: &zenpixels::PixelFormat) -> zenpixels::Transfer {
-    f.color.transfer().unwrap_or(zenpixels::Transfer::Unknown)
+    f.color().transfer().unwrap_or(zenpixels::Transfer::Unknown)
 }
 
 /// Convert a view to packed sRGB8 (validating dims) for the native SDR path.

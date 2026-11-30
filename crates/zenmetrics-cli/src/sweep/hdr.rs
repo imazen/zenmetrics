@@ -861,7 +861,7 @@ fn decode_jxl_to_nits(bytes: &[u8]) -> Result<NitsImage, Err> {
     // pixel descriptor, but this path does not) — gate on either signal.
     let view = output.pixels.as_view();
     let cicp_is_pq = matches!(output.info.cicp, Some((_, 16, _, _)));
-    let desc_is_pq = view.format().color.transfer() == Some(zenpixels::Transfer::Pq);
+    let desc_is_pq = view.format().color().transfer() == Some(zenpixels::Transfer::Pq);
     if !cicp_is_pq && !desc_is_pq {
         return Err(format!(
             "HDR decode-back: decoded variant carries no PQ signaling \
@@ -869,7 +869,7 @@ fn decode_jxl_to_nits(bytes: &[u8]) -> Result<NitsImage, Err> {
              round-trip the HDR color encoding, so this is not an HDR variant \
              (refusing to guess a nits scale)",
             output.info.cicp,
-            view.format().color,
+            view.format().color(),
         )
         .into());
     }
@@ -979,7 +979,7 @@ fn pq_slice_to_nits(s: &zenpixels::PixelView<'_>) -> Result<NitsImage, Err> {
 
     let fmt = s.format();
     let (w, h) = (s.width() as usize, s.height() as usize);
-    let channels: usize = match fmt.layout.order {
+    let channels: usize = match fmt.layout().order() {
         ChannelOrder::Rgb => 3,
         ChannelOrder::Rgba => 4,
         ChannelOrder::Gray => 1,
@@ -1000,7 +1000,7 @@ fn pq_slice_to_nits(s: &zenpixels::PixelView<'_>) -> Result<NitsImage, Err> {
             rgb.extend_from_slice(&[pq_eotf(px[0]), pq_eotf(px[1]), pq_eotf(px[2])]);
         }
     };
-    match fmt.layout.sample {
+    match fmt.layout().sample() {
         SampleType::U16 => {
             let row_bytes = w * channels * 2;
             for y in 0..h {

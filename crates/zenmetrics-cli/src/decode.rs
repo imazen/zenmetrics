@@ -445,7 +445,7 @@ fn decode_avif_default_with_policy(
     // Other accepted SDR transfer codes stay at today's code-value behavior.
     // Tagging BT.709, for example, would perform a real BT.709 -> sRGB
     // conversion and change scores for a metadata-only AVIF edit.
-    let desc = avif_sdr_descriptor(pixels.format(), &info);
+    let desc = avif_sdr_descriptor(pixels.format(), &info)?;
     let pixels = pixels.reinterpret_bytes(desc)?;
     pixel_buffer_to_rgb8_with_policy(&pixels, policy)
 }
@@ -526,14 +526,16 @@ fn decode_avif_zencodec_with_policy(
 fn avif_sdr_descriptor(
     fmt: &zenpixels::PixelFormat,
     info: &zenavif::ImageInfo,
-) -> zenpixels::PixelFormat {
-    if info.transfer_characteristics.0 == 13 && info.color_primaries.0 == 1 {
-        fmt.clone()
-            .with_transfer(zenpixels::Transfer::Srgb)
-            .with_primaries(zenpixels::Primaries::Bt709)
-    } else {
-        fmt.clone().with_transfer(zenpixels::Transfer::Unknown)
-    }
+) -> Result<zenpixels::PixelFormat, Box<dyn std::error::Error>> {
+    Ok(
+        if info.transfer_characteristics.0 == 13 && info.color_primaries.0 == 1 {
+            fmt.clone()
+                .with_transfer(zenpixels::Transfer::Srgb)?
+                .with_primaries(zenpixels::Primaries::Bt709)
+        } else {
+            fmt.clone().with_transfer(zenpixels::Transfer::Unknown)
+        }?,
+    )
 }
 
 #[cfg(not(feature = "avif"))]
@@ -937,31 +939,31 @@ pub fn pixel_slice_to_rgb8_with_policy(
     let height = pixels.height();
     let src_fmt = pixels.format();
     let has_alpha = matches!(
-        src_fmt.color.alpha(),
+        src_fmt.color().alpha(),
         AlphaMode::Straight | AlphaMode::Premultiplied
     );
     let target_fmt = |base: zenpixels::PixelFormat| {
-        let mut dst = base;
-        match src_fmt.color {
+        let mut color = base.color().clone();
+        match src_fmt.color() {
             ColorSpace::Rgb {
                 primaries,
                 transfer,
                 ..
             } => {
-                if transfer == Transfer::Unknown {
-                    dst = dst
+                if *transfer == Transfer::Unknown {
+                    color = color
                         .with_transfer(Transfer::Unknown)
-                        .with_primaries(primaries);
-                } else if primaries == zenpixels::Primaries::Unknown {
-                    dst = dst.with_primaries(zenpixels::Primaries::Unknown);
+                        .with_primaries(*primaries);
+                } else if *primaries == zenpixels::Primaries::Unknown {
+                    color = color.with_primaries(zenpixels::Primaries::Unknown);
                 }
             }
             ColorSpace::RgbCustom {
-                ref primaries,
+                primaries,
                 transfer: Transfer::Unknown,
                 ..
             } => {
-                dst = dst
+                color = color
                     .with_transfer(Transfer::Unknown)
                     .with_custom_primaries(**primaries);
             }
@@ -969,16 +971,16 @@ pub fn pixel_slice_to_rgb8_with_policy(
                 transfer: Transfer::Unknown,
                 ..
             } => {
-                dst = dst.with_transfer(Transfer::Unknown);
+                color = color.with_transfer(Transfer::Unknown);
             }
             _ => {}
         }
-        dst
+        zenpixels::PixelFormat::new(base.layout(), color).map_err(|e| e.to_string())
     };
     let policy = ConvertPolicy::permissive();
 
     if has_alpha {
-        let dst_fmt = target_fmt(formats::RGBA8_SRGB.clone());
+        let dst_fmt = target_fmt(formats::RGBA8_SRGB.clone())?;
         let converted = convert_to_buf(pixels, &dst_fmt, &policy)
             .map_err(|e| format!("decode: cannot convert {src_fmt:?} → RGBA8_SRGB: {e}"))?;
 
@@ -998,7 +1000,7 @@ pub fn pixel_slice_to_rgb8_with_policy(
             height,
         })
     } else {
-        let dst_fmt = target_fmt(formats::RGB8_SRGB.clone());
+        let dst_fmt = target_fmt(formats::RGB8_SRGB.clone())?;
         let converted = convert_to_buf(pixels, &dst_fmt, &policy)
             .map_err(|e| format!("decode: cannot convert {src_fmt:?} → RGB8_SRGB: {e}"))?;
 
@@ -1067,7 +1069,7 @@ mod tests {
             let mut decoder = zenavif::ManagedAvifDecoder::new(&bytes, &cfg).unwrap();
             let (native, info) = decoder.decode_full(&enough::Unstoppable).unwrap();
             assert_eq!(info.transfer_characteristics.0, tc as u8);
-            let desc = avif_sdr_descriptor(native.format(), &info);
+            let desc = avif_sdr_descriptor(native.format(), &info).unwrap();
             let transfer = match desc.color {
                 zenpixels::ColorSpace::Rgb { transfer, .. }
                 | zenpixels::ColorSpace::Gray { transfer, .. } => transfer,
@@ -1095,8 +1097,8 @@ mod tests {
             );
 
             let slice = tagged.as_view();
-            assert_eq!(slice.format().layout.order, ChannelOrder::Rgb);
-            let bpc = match slice.format().layout.sample {
+            assert_eq!(slice.format().layout().order(), ChannelOrder::Rgb);
+            let bpc = match slice.format().layout().sample() {
                 SampleType::U8 => 1,
                 SampleType::U16 => 2,
                 other => panic!("unexpected native channel type {other:?}"),
@@ -1138,10 +1140,10 @@ mod tests {
         let desc = native.format().clone().with_transfer(Transfer::Srgb);
         let tagged = native.reinterpret_bytes(desc).unwrap();
         let slice = tagged.as_view();
-        assert_eq!(slice.format().layout.sample, SampleType::U16);
-        let channels = slice.format().layout.order.channels();
+        assert_eq!(slice.format().layout().sample(), SampleType::U16);
+        let channels = slice.format().layout().order().channels();
         assert!(matches!(
-            slice.format().layout.order,
+            slice.format().layout().order(),
             ChannelOrder::Gray | ChannelOrder::Rgb
         ));
         let got = decode_avif(MONO_10B_AVIF).unwrap();
@@ -1214,7 +1216,7 @@ mod high_depth_funnel_tests {
     #[test]
     fn integer_sdr_funnel_rounds_native_codes_exactly() {
         let codes = [0u16, 1, 128, 33025, 32768, 65535];
-        let graya16_srgb = PixelFormat::new(
+        let graya16_srgb = PixelFormat::new_const(
             SampleLayout::GRAYA16,
             ColorSpace::Gray {
                 transfer: Transfer::Srgb,
@@ -1229,9 +1231,9 @@ mod high_depth_funnel_tests {
             formats::GRAY16_SRGB.clone(),
             graya16_srgb,
         ] {
-            let channels = desc.layout.order.channels();
+            let channels = desc.layout().order().channels();
             let has_alpha = matches!(
-                desc.color.alpha(),
+                desc.color().alpha(),
                 AlphaMode::Straight | AlphaMode::Premultiplied
             );
             let mut bytes = Vec::new();
@@ -1288,7 +1290,7 @@ mod png16_route_tests {
         )
         .unwrap();
         assert_eq!(
-            native.pixels.format().layout.sample,
+            native.pixels.format().layout().sample(),
             zenpixels::SampleType::U16
         );
         let got = decode_png(&encoded).unwrap();
@@ -1326,7 +1328,7 @@ mod jxl16_route_tests {
         assert!(encoded.len() < 30_000);
         let native = zenjxl::decode(&encoded, None, &[]).unwrap();
         assert_eq!(
-            native.pixels.format().layout.sample,
+            native.pixels.format().layout().sample(),
             zenpixels::SampleType::U16
         );
         let got = decode_jxl(&encoded).unwrap();
@@ -1373,7 +1375,7 @@ mod tiff16_route_tests {
         )
         .unwrap();
         assert_eq!(
-            native.pixels.format().layout.sample,
+            native.pixels.format().layout().sample(),
             zenpixels::SampleType::U16
         );
         let got = decode_tiff(&encoded).unwrap();

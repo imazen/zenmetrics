@@ -24,7 +24,7 @@ fn load(path: &Path) -> (Vec<u8>, usize, usize) {
     )
     .unwrap();
     let s = decoded.pixels.as_view();
-    assert_eq!(s.format().layout.bytes_per_pixel(), 3);
+    assert_eq!(s.format().layout().bytes_per_pixel(), 3);
     let (w, h) = (s.width() as usize, s.height() as usize);
     let bytes = s.as_strided_bytes();
     let mut out = Vec::new();

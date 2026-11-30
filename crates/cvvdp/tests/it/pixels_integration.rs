@@ -29,7 +29,7 @@ fn score_pixels_matches_score_bytes() {
     let mut cv = Cvvdp::new(w as u32, h as u32, CvvdpParams::default()).unwrap();
     let jod_bytes = cv.score(&r, &d).unwrap();
 
-    let row_bytes = w * formats::RGB8_SRGB.layout.bytes_per_pixel();
+    let row_bytes = w * formats::RGB8_SRGB.layout().bytes_per_pixel();
     let r_slice =
         PixelView::new(&r, w as u32, h as u32, row_bytes, &formats::RGB8_SRGB).expect("ref slice");
     let d_slice =

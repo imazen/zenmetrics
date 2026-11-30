@@ -175,12 +175,16 @@ impl PlanarFormat {
         let pack = BitPacking::lsb(10).expect("nonzero bit depth");
         Self {
             planes: alloc::vec![
-                PlaneFormat::new(PlaneRole::Y, SampleType::U16).with_packing(pack),
+                PlaneFormat::new(PlaneRole::Y, SampleType::U16)
+                    .try_with_packing(pack)
+                    .expect("10-bit codes fit in U16"),
                 PlaneFormat::new(PlaneRole::Cb, SampleType::U16)
-                    .with_packing(pack)
+                    .try_with_packing(pack)
+                    .expect("10-bit codes fit in U16")
                     .with_subsampling(2, 2),
                 PlaneFormat::new(PlaneRole::Cr, SampleType::U16)
-                    .with_packing(pack)
+                    .try_with_packing(pack)
+                    .expect("10-bit codes fit in U16")
                     .with_subsampling(2, 2),
             ],
             color: None,

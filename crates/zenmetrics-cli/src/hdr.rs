@@ -194,7 +194,7 @@ fn nits_to_common_primaries(image: NitsImage, cp: u8) -> Result<NitsImage, Err> 
         _ => return Err(format!("unsupported HDR primaries {cp}; full CMS required").into()),
     };
     let policy = ConvertPolicy::permissive().with_gamut(GamutPolicy::PreserveExtended);
-    let src_fmt = formats::RGBF32_LINEAR.clone().with_primaries(primaries);
+    let src_fmt = formats::RGBF32_LINEAR.clone().with_primaries(primaries)?;
     let plan = RowPlan::build(&src_fmt, &formats::RGBF32_LINEAR, &policy, None)?;
     let mut rgb = vec![0.0f32; image.rgb.len()];
     let width = image.width as usize;
@@ -269,7 +269,7 @@ fn decode_pq_jxl_in_basis(path: &Path, common: bool) -> Result<NitsImage, Err> {
     let output = zenjxl::decode(&data, None, &[]).map_err(|e| format!("zenjxl: {e}"))?;
     let view = output.pixels.as_view();
     let cicp_is_pq = matches!(output.info.cicp, Some((_, 16, _, _)));
-    let desc_is_pq = view.format().color.transfer() == Some(zenpixels::Transfer::Pq);
+    let desc_is_pq = view.format().color().transfer() == Some(zenpixels::Transfer::Pq);
     if !cicp_is_pq && !desc_is_pq {
         return Err(format!(
             "HDR JXL decode: variant carries no PQ signaling (info.cicp={:?}, \
@@ -277,7 +277,7 @@ fn decode_pq_jxl_in_basis(path: &Path, common: bool) -> Result<NitsImage, Err> {
              color encoding, so this is not an HDR variant (refusing to guess a \
              nits scale). Score it through the SDR path instead (drop --hdr).",
             output.info.cicp,
-            view.format().color,
+            view.format().color(),
         )
         .into());
     }
@@ -315,7 +315,7 @@ fn pq_slice_to_nits(s: &zenpixels::PixelView<'_>) -> Result<NitsImage, Err> {
 
     let fmt = s.format();
     let (w, h) = (s.width() as usize, s.height() as usize);
-    let channels: usize = match fmt.layout.order {
+    let channels: usize = match fmt.layout().order() {
         ChannelOrder::Rgb => 3,
         ChannelOrder::Rgba => 4,
         ChannelOrder::Gray => 1,
@@ -336,7 +336,7 @@ fn pq_slice_to_nits(s: &zenpixels::PixelView<'_>) -> Result<NitsImage, Err> {
             rgb.extend_from_slice(&[pq_eotf(px[0]), pq_eotf(px[1]), pq_eotf(px[2])]);
         }
     };
-    match fmt.layout.sample {
+    match fmt.layout().sample() {
         SampleType::U16 => {
             let row_bytes = w * channels * 2;
             for y in 0..h {
@@ -489,7 +489,7 @@ fn slice_to_rgb16(s: &zenpixels::PixelView<'_>) -> Result<(Vec<u16>, u32, u32), 
     use zenpixels::{ChannelOrder, SampleType};
     let (w, h) = (s.width() as usize, s.height() as usize);
     let fmt = s.format();
-    let channels: usize = match fmt.layout.order {
+    let channels: usize = match fmt.layout().order() {
         ChannelOrder::Rgb => 3,
         ChannelOrder::Rgba => 4,
         ChannelOrder::Gray => 1,
@@ -507,7 +507,7 @@ fn slice_to_rgb16(s: &zenpixels::PixelView<'_>) -> Result<(Vec<u16>, u32, u32), 
             rgb16.extend_from_slice(&px[..3]);
         }
     };
-    match fmt.layout.sample {
+    match fmt.layout().sample() {
         SampleType::U16 => {
             let row_bytes = w * channels * 2;
             for y in 0..h {

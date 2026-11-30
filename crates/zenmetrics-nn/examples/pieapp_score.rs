@@ -18,7 +18,7 @@ fn load(path: &str) -> (Vec<u8>, usize, usize) {
     .expect("decode PNG");
     let pixels = decoded.pixels.as_view();
     assert_eq!(
-        pixels.format().layout.bytes_per_pixel(),
+        pixels.format().layout().bytes_per_pixel(),
         3,
         "expected RGB8: {path}"
     );
