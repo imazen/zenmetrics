@@ -2616,9 +2616,9 @@ dependencies = [
 
 [[package]]
 name = "forust-ml"
-version = "0.8.0"
+version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bd88b4f1f4e4d38a20c98795aa3f6a50d3c8732175d7179ba49b8dc78620888e"
+checksum = "762656a13595f848e9318bbd06b50a734ecdb77dc75ccd9d29a1782b466714f4"
 dependencies = [
  "log",
  "rand 0.8.8",
@@ -5543,7 +5543,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix 1.1.4",
  "windows-sys 0.61.2",
