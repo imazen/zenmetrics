@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{self, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 mod archive_store;
 mod evif_output;
@@ -284,7 +284,11 @@ fn spawn_spot_reclaim(
     };
     std::thread::spawn(move || {
         if signals.forever().next().is_some() {
-            if let Some(id) = inflight.lock().ok().and_then(|g| g.clone()) {
+            let claim = inflight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(id) = claim {
                 let released = release_claim_r2_key_for_worker(
                     &endpoint,
                     &bucket,
@@ -368,7 +372,11 @@ fn spawn_spot_reclaim_chunk(
                 "zenfleet-worker: spot preemption — signal handler fired, attempting release"
             );
             let _ = io::stderr().flush();
-            if let Some(cid) = inflight.lock().ok().and_then(|g| g.clone()) {
+            let claim = inflight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if let Some(cid) = claim {
                 let released =
                     release_claim_r2_key_for_worker(&endpoint, &bucket, &prefix, &cid, &worker);
                 eprintln!(
@@ -415,8 +423,8 @@ where
 {
     move |cid: &str| {
         let won = claim_chunk(cid);
-        if won && let Ok(mut g) = inflight.lock() {
-            *g = Some(cid.to_string());
+        if won {
+            *inflight.lock().unwrap_or_else(PoisonError::into_inner) = Some(cid.to_string());
         }
         won
     }
@@ -425,6 +433,8 @@ where
 /// Chunk ids this worker currently holds a lease on (claim won, chunk not yet finished).
 /// Read by [`spawn_chunk_heartbeat`]; written by [`track_chunk_held`] (add on a won claim)
 /// and by the progress-renewal closure (remove once the chunk reports `done >= total`).
+/// Guards protect complete ids and set membership. Ownership checks and R2
+/// operations run outside the guards.
 type HeldChunks = Arc<Mutex<std::collections::BTreeSet<String>>>;
 type ChunkInflight = Arc<Mutex<Option<String>>>;
 
@@ -439,13 +449,12 @@ fn track_chunk_renewal(
     if !finished && *outcome == HeartbeatOutcome::Renewed {
         return;
     }
-    if let Ok(mut g) = held.lock() {
-        g.remove(cid);
-    }
-    if let Ok(mut g) = inflight.lock()
-        && g.as_deref() == Some(cid)
-    {
-        *g = None;
+    held.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(cid);
+    let mut current = inflight.lock().unwrap_or_else(PoisonError::into_inner);
+    if current.as_deref() == Some(cid) {
+        *current = None;
     }
 }
 
@@ -457,8 +466,10 @@ where
 {
     move |cid: &str| {
         let won = claim_chunk(cid);
-        if won && let Ok(mut g) = held.lock() {
-            g.insert(cid.to_string());
+        if won {
+            held.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(cid.to_string());
         }
         won
     }
@@ -576,8 +587,10 @@ fn spawn_chunk_heartbeat(
             std::thread::sleep(interval);
             let cids: Vec<String> = held
                 .lock()
-                .map(|g| g.iter().cloned().collect())
-                .unwrap_or_default();
+                .unwrap_or_else(PoisonError::into_inner)
+                .iter()
+                .cloned()
+                .collect();
             for cid in cids {
                 let key = format!("{prefix}/{cid}");
                 let now = std::time::SystemTime::now()
@@ -3582,8 +3595,9 @@ pub fn run(cfg: &WorkerConfig) -> Result<ExecOutcome, WorkerRunError> {
                                 cc.spec_threshold_secs,
                                 &cfg.worker,
                             );
-                            if won && let Ok(mut g) = inflight.lock() {
-                                *g = Some(id.clone());
+                            if won {
+                                *inflight.lock().unwrap_or_else(PoisonError::into_inner) =
+                                    Some(id.clone());
                             }
                             won
                         },
@@ -4407,6 +4421,58 @@ mod tests {
 
     // ──────────────────── chunked claim path (ZEN_CHUNK_WALL_SEC) ────────────────────
 
+    #[test]
+    fn workerfix_lease_bookkeeping_recovers_poisoned_guards() {
+        let held = HeldChunks::default();
+        let inflight = ChunkInflight::default();
+        assert!(std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _held = held.lock().unwrap();
+                    let _inflight = inflight.lock().unwrap();
+                    panic!("unwind holding lease bookkeeping");
+                })
+                .join()
+                .is_err()
+        }));
+
+        let claim = track_chunk_held(
+            held.clone(),
+            track_chunk_inflight(inflight.clone(), |_| true),
+        );
+        assert!(claim("chunk-win"));
+        assert!(
+            held.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .contains("chunk-win")
+        );
+        assert_eq!(
+            inflight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_deref(),
+            Some("chunk-win")
+        );
+        track_chunk_renewal(
+            &held,
+            &inflight,
+            "chunk-win",
+            &HeartbeatOutcome::Lost,
+            false,
+        );
+        assert!(
+            held.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
+        assert!(
+            inflight
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_none()
+        );
+    }
+
     /// The Nomad-migration P0 precondition this landed: the chunked path now tracks its in-flight
     /// claim (previously nothing did — `spawn_spot_reclaim_chunk` would always find `None` and
     /// SIGTERM would just fall through to the full-TTL stale-reclaim, the exact stall the ADR
@@ -5058,11 +5124,7 @@ mod tests {
             Some(1),
         );
         assert!(first.done > 0 && first.done < cells.len());
-        assert_eq!(
-            durable.len(),
-            first.done as usize,
-            "publish before returning"
-        );
+        assert_eq!(durable.len(), first.done, "publish before returning");
         let completed: HashSet<_> = durable.iter().map(|r| r.job_id.clone()).collect();
         // Peers finish the rest while this worker runs its one long chunk.
         for d in &cells {
