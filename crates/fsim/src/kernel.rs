@@ -905,7 +905,11 @@ impl FilterBank {
 fn filter_bank(w: usize, h: usize) -> std::sync::Arc<FilterBank> {
     static CACHE: std::sync::Mutex<Option<(usize, usize, std::sync::Arc<FilterBank>)>> =
         std::sync::Mutex::new(None);
-    let mut g = CACHE.lock().unwrap();
+    // A build can unwind before publication. The previous complete bank
+    // remains valid because the slot is replaced only after construction.
+    let mut g = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     match &*g {
         Some((bw, bh, b)) if *bw == w && *bh == h => b.clone(),
         _ => {
@@ -914,6 +918,14 @@ fn filter_bank(w: usize, h: usize) -> std::sync::Arc<FilterBank> {
             b
         }
     }
+}
+
+#[cfg(all(test, feature = "std"))]
+#[test]
+fn cache_accepts_valid_size_after_build_unwinds() {
+    assert!(std::panic::catch_unwind(|| filter_bank(0, 0)).is_err());
+    let bank = filter_bank(8, 8);
+    assert_eq!(bank.filters[0][0].len(), 8 * 8);
 }
 
 #[cfg(not(feature = "std"))]

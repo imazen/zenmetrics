@@ -3,6 +3,9 @@
 //! verbatim from the C mex — see `validation/`), API contract checks,
 //! and per-tier parity.
 
+#[cfg(not(feature = "std"))]
+extern crate std;
+
 use alloc::vec::Vec;
 
 use crate::*;

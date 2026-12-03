@@ -2,6 +2,9 @@
 //! the authors' `FR_FSIMc.m`), API contract checks, and per-tier
 //! parity.
 
+#[cfg(not(feature = "std"))]
+extern crate std;
+
 use alloc::vec::Vec;
 
 use crate::*;
@@ -108,7 +111,7 @@ fn plane_goldens() {
             g.3
         );
     }
-    eprintln!("worst plane golden delta: {worst:e}");
+    std::eprintln!("worst plane golden delta: {worst:e}");
 }
 
 /// Channel plane assignment matching `validation/gen_goldens.m`:
@@ -157,7 +160,7 @@ fn rgb_goldens() {
             s.fsimc
         );
     }
-    eprintln!("worst rgb golden delta: {worst:e}");
+    std::eprintln!("worst rgb golden delta: {worst:e}");
 }
 
 #[test]
