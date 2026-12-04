@@ -253,6 +253,15 @@ Workspace conventions per the global rules:
 
 - Add archive-bound, non-installable exact-steering smoke transport and per-smoke GNU time receipts; registered fit execution is unchanged.
 
+## margarine
+
+- Add the unpublished opt-in JXL-RDO library: direct strided linear-RGB and
+  standard JXL-XYB cube+A ingress, cached reference bands/masks, actual parent
+  regions, streaming five-norm score-only output, and the pinned zenpsy-api
+  adapter (`19dcb3d3`). The separate local-adaptation experiment retains its
+  measured errors and timings in `crates/margarine/JXL_RDO.md`; no canonical
+  speed win or corpus qualification is claimed.
+
 ## zenmetrics-pyiqa-ports
 
 ### Added
