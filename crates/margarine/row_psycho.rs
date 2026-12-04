@@ -32,7 +32,7 @@ struct Node {
     cache: Vec<Option<(usize, Row)>>,
     generated: usize,
 }
-pub(crate) trait RowSource {
+pub(crate) trait RowSource: Sync {
     fn size(&self) -> (usize, usize);
     fn row(&self, y: usize, factor: usize, out: [&mut [f32]; 3]);
     fn opsin(&self, a: &[f32], b: &[f32], intensity: f32, w: usize, out: &mut [f32]) {
@@ -40,6 +40,14 @@ pub(crate) trait RowSource {
     }
     fn cheap(&self) -> bool {
         false
+    }
+}
+impl RowSource for ingress::EncodedRows<'_> {
+    fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+    fn row(&self, y: usize, factor: usize, out: [&mut [f32]; 3]) {
+        self.linear_planar_row(y, factor, out);
     }
 }
 pub(crate) struct Graph<'a> {
