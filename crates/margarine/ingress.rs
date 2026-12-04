@@ -415,6 +415,17 @@ pub(crate) fn load(path: impl AsRef<Path>) -> Result<(Vec<f32>, usize, usize)> {
     convert(decode(path)?)
 }
 
+// Pull encoded ingress through the same graph contract as native JXL planes.
+#[cfg(feature = "row-psycho")]
+impl crate::row_psycho::RowSource for EncodedRows<'_> {
+    fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+    fn row(&self, y: usize, factor: usize, out: [&mut [f32]; 3]) {
+        self.linear_planar_row(y, factor, out);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

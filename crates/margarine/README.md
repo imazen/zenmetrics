@@ -30,6 +30,15 @@ with their BSD license, source commit and SHA-256 hashes in `SOURCE.json`.
 The teacher dependency pins the same source revision. No arithmetic changes
 are intended by the repository migration.
 
+## JXL-RDO library fork
+
+Opt into `jxl-rdo` for independently strided linear-sRGB (`jxlrgb`) and standard
+JXL-XYB pull inputs, immutable `MargarineRef` caches, parent-cache regions, and
+score-only row reductions. `zenpsy` adds the pinned generic metric adapter.
+The exact bridge and experimental local adaptation have distinct modes.
+[Contracts, measurements and reproduction](JXL_RDO.md) describe their limits;
+the initial experiment does not establish a speed win over the canonical CLI.
+
 ## Qualification and experiments
 
 The separate `linear-steering` experiment builds `margarine-steer`, which accepts

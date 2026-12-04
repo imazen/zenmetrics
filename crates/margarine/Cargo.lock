@@ -129,9 +129,9 @@ checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
 
 [[package]]
 name = "enough"
-version = "0.4.4"
+version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8e1bd41ecce82c300d0c84fa35b080fa6db50a5398b18f1abf0357bb067549e"
+checksum = "877362cb7b70d1c617f0cd3c67708bd58d894a86af5104018e2c10ebaee3c02f"
 
 [[package]]
 name = "errno"
@@ -171,6 +171,15 @@ checksum = "7e72ed92b67c146290f88e9c89d60ca163ea417a446f61ffd7b72df3e7f1dfd5"
 dependencies = [
  "rustix",
  "windows-sys",
+]
+
+[[package]]
+name = "how-far"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "090dfeab9752b8574ff7b6fcfc96af46f4e4fc5b2cd0a3462e6d419b076eb7d1"
+dependencies = [
+ "enough",
 ]
 
 [[package]]
@@ -252,6 +261,7 @@ version = "0.0.0"
 dependencies = [
  "archmage",
  "butteraugli",
+ "bytemuck",
  "enough",
  "image",
  "imgref",
@@ -259,6 +269,7 @@ dependencies = [
  "rayon",
  "rgb",
  "zenbench",
+ "zenpsy-api",
  "zensim",
  "zenstats",
 ]
@@ -743,6 +754,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenpixels"
+version = "0.5.0"
+source = "git+https://github.com/imazen/zenpixels?rev=246b6db9a0221f6af575bf4f01b3b3403117bad7#246b6db9a0221f6af575bf4f01b3b3403117bad7"
+dependencies = [
+ "bytemuck",
+ "whereat",
+]
+
+[[package]]
 name = "zenpredict"
 version = "0.2.0"
 source = "git+https://github.com/imazen/zenanalyze?rev=05de3cbc44b19d8769077d99710b0146c761d6df#05de3cbc44b19d8769077d99710b0146c761d6df"
@@ -751,6 +771,16 @@ dependencies = [
  "bytemuck",
  "libm",
  "lz4_flex",
+]
+
+[[package]]
+name = "zenpsy-api"
+version = "0.1.0"
+source = "git+https://github.com/imazen/zenpixels?rev=246b6db9a0221f6af575bf4f01b3b3403117bad7#246b6db9a0221f6af575bf4f01b3b3403117bad7"
+dependencies = [
+ "how-far",
+ "whereat",
+ "zenpixels 0.5.0",
 ]
 
 [[package]]
@@ -767,7 +797,7 @@ dependencies = [
  "safe_unaligned_simd",
  "whereat",
  "zenblend",
- "zenpixels",
+ "zenpixels 0.2.16",
 ]
 
 [[package]]

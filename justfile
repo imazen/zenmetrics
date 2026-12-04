@@ -331,6 +331,17 @@ margarine-check:
     nice -n 19 cargo test --manifest-path crates/margarine/Cargo.toml -j 2
     nice -n 19 cargo clippy --manifest-path crates/margarine/Cargo.toml --all-targets -j 2 -- -D warnings
 
+# JXL-RDO library fork; caller supplies run-heavy and an isolated Cargo target.
+margarine-jxl-check:
+    cargo fmt --manifest-path crates/margarine/Cargo.toml --check
+    rustfmt --edition 2024 --config skip_children=true --check crates/margarine/lib.rs crates/margarine/rdo.rs crates/margarine/rdo_kernel.rs crates/margarine/rdo_image.rs crates/margarine/rdo_tests.rs crates/margarine/rdo_bench.rs crates/margarine/zenpsy.rs crates/margarine/zenpsy_tests.rs crates/margarine/ingress.rs crates/margarine/row_psycho.rs
+    cargo test --locked --manifest-path crates/margarine/Cargo.toml --no-default-features --features jxl-rdo,zenpsy
+    cargo clippy --locked --manifest-path crates/margarine/Cargo.toml --no-default-features --features jxl-rdo,zenpsy --all-targets -- -D warnings
+
+margarine-jxl-benchmark output:
+    cargo build --locked --release --manifest-path crates/margarine/Cargo.toml --no-default-features --features jxl-rdo-bench,zenpsy --bin margarine-jxl-bench
+    "{{env_var_or_default("CARGO_TARGET_DIR", "crates/margarine/target")}}/release/margarine-jxl-bench" "{{output}}"
+
 # Caller may wrap this in run-heavy on Linux; use a fresh output directory.
 margarine-bootstrap scores output draws="2000" seed="20260926":
     nice -n 19 crates/margarine/target/release/margarine-eval --bootstrap-all "{{scores}}" "{{output}}" "{{draws}}" "{{seed}}"
