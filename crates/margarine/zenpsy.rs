@@ -23,6 +23,18 @@ fn native(e: RdoError) -> whereat::At<MetricError> {
     };
     whereat::at(MetricError::from_detail(kind, e).with_metric(FAMILY))
 }
+fn pulse_error(error: crate::PulseError) -> whereat::At<MetricError> {
+    match error {
+        crate::PulseError::Native(error) => native(error),
+        crate::PulseError::Stopped(reason) => whereat::at(
+            MetricError::from_detail(
+                ErrorKind::Stopped(reason),
+                crate::PulseError::Stopped(reason),
+            )
+            .with_metric(FAMILY),
+        ),
+    }
+}
 fn controls(o: EvalOpts<'_>) -> MetricResult<()> {
     o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
     helpers::validate_map_request(o, ["diffmap"]).map_err(|e| helpers::context(e, FAMILY))?;
@@ -32,12 +44,6 @@ fn controls(o: EvalOpts<'_>) -> MetricResult<()> {
         return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY));
     }
     Ok(())
-}
-fn observed(e: crate::rdo::ObservedError<whereat::At<MetricError>>) -> whereat::At<MetricError> {
-    match e {
-        crate::rdo::ObservedError::Native(e) => native(e),
-        crate::rdo::ObservedError::Checkpoint(e) => helpers::context(e, FAMILY),
-    }
 }
 fn maps(o: EvalOpts<'_>) -> NativeMaps {
     if o.diagnostics() {
@@ -167,20 +173,41 @@ impl Metric for MargarineMetric {
         b: &FrameView<'_>,
         o: EvalOpts<'_>,
     ) -> MetricResult<Self::Output> {
-        let mut prepared = self.warm_reference(a, o)?;
-        prepared.evaluate(b, o)
+        if !o.pulse().may_report() {
+            let mut prepared = self.warm_reference(a, o)?;
+            return prepared.evaluate(b, o);
+        }
+        use how_far::{Complete, PhaseSpec, Stages, Total};
+        let mut stages = Stages::new(
+            o.pulse(),
+            &[
+                PhaseSpec::new("reference", 1, Total::Unknown),
+                PhaseSpec::new("candidate", 1, Total::Unknown),
+            ],
+        );
+        let prepared = stages.run_classified(api::is_stopped, |pulse| {
+            self.warm_reference(a, o.with_pulse(pulse))
+        });
+        let result = match prepared {
+            Ok(mut prepared) => stages.run_classified(api::is_stopped, |pulse| {
+                prepared.evaluate(b, o.with_pulse(pulse))
+            }),
+            Err(error) => Err(error),
+        };
+        stages.complete_classified(result, api::is_stopped)
     }
 }
 impl PrepareReference for MargarineMetric {
     type Prepared = PreparedMargarine;
     fn reference_memory(&self, w: u32, h: u32) -> Option<ReferenceMemory> {
         MargarineRef::memory_estimate(w as usize, h as usize, self.config).map(|n| {
-            ReferenceMemory::new((n + std::mem::size_of::<PreparedMargarine>()) as u64, None)
+            ReferenceMemory::new((n + core::mem::size_of::<PreparedMargarine>()) as u64, None)
         })
     }
     fn warm_reference(&self, a: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Prepared> {
         with_input(a, o, |input| {
-            let reference = MargarineRef::new(input, self.config).map_err(native)?;
+            let reference =
+                MargarineRef::new_with_pulse(input, self.config, o.pulse()).map_err(pulse_error)?;
             o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
             Ok(PreparedMargarine {
                 reference,
@@ -199,23 +226,22 @@ impl WarmReference for PreparedMargarine {
     }
     fn evaluate(&mut self, b: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
         with_input(b, o, |input| {
-            input.admit(&self.reference.config()).map_err(native)?;
             let (w, h) = self.reference.size();
             let result = self
                 .reference
-                .compare_observed(
+                .compare_with_pulse(
                     Rect {
                         x: 0,
                         y: 0,
                         width: w,
                         height: h,
                     },
-                    &input,
+                    input,
                     &mut self.scratch,
                     maps(o),
-                    &mut || o.checkpoint(),
+                    o.pulse(),
                 )
-                .map_err(observed)?;
+                .map_err(pulse_error)?;
             o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
             assessment(result)
         })
@@ -233,13 +259,16 @@ impl PrepareRegion for PreparedMargarine {
     type Region<'a> = MargarineRegion<'a>;
     fn region_memory(&self, _w: u32, _h: u32) -> Option<ReferenceMemory> {
         Some(ReferenceMemory::new(
-            std::mem::size_of::<MargarineRegion<'_>>() as u64,
+            core::mem::size_of::<MargarineRegion<'_>>() as u64,
             None,
         ))
     }
     fn warm_region<'a>(&'a self, p: PixelRect, o: EvalOpts<'_>) -> MetricResult<Self::Region<'a>> {
         controls(o)?;
         let r = rect(p);
+        if r.width > 0 && r.height > 0 && (r.width < 8 || r.height < 8) {
+            return fail(MetricError::new(ErrorKind::TooSmall).with_metric(FAMILY));
+        }
         self.reference.validate_region(r).map_err(native)?;
         if o.max_pixels()
             .is_some_and(|n| r.width as u64 * r.height as u64 > n)
@@ -263,13 +292,10 @@ impl WarmReference for MargarineRegion<'_> {
     }
     fn evaluate(&mut self, b: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
         with_input(b, o, |input| {
-            input.admit(&self.parent.config()).map_err(native)?;
             let result = self
                 .parent
-                .compare_observed(self.rect, &input, &mut self.scratch, maps(o), &mut || {
-                    o.checkpoint()
-                })
-                .map_err(observed)?;
+                .compare_with_pulse(self.rect, input, &mut self.scratch, maps(o), o.pulse())
+                .map_err(pulse_error)?;
             o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
             assessment(result)
         })

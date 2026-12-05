@@ -34,3 +34,11 @@ and region contracts are in [JXL_RDO.md](JXL_RDO.md). Preserve canonical bit
 parity, parent-cache pointer slicing, score-only map absence, and exact versus
 experimental mode separation. The initial local-adaptation experiment has
 substantial error and no canonical speed win; do not select it by default.
+
+### Preparation row-walk cancellation (2026-12-05, fixed)
+
+Preparation previously polled only around the whole native decomposition.
+The pulse-aware entry now observes completed frequency rows at both scales;
+comparison reports exact output-row totals. Preserve the non-reporting fast
+path (no Stages planning), both stop reasons, final partial-batch flushing and
+the testkit's exhaustive protocol checks. Canonical ingress stays unchanged.

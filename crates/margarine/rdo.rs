@@ -1,6 +1,10 @@
 //! Native planar inputs, immutable reference caches and bounded candidate scoring.
+use crate::row_psycho::RowSource as _;
 use crate::{ButteraugliParams, bounded_diff, image, mask, opsin, psycho, row_psycho};
-use std::fmt;
+use core::fmt;
+use how_far::{
+    AsStopReason, Complete, NoPulse, Paced, PhaseSpec, Pulse, Stages, StopReason, Total,
+};
 
 /// Native failures, retained as adapter error details.
 #[derive(Debug)]
@@ -21,11 +25,85 @@ impl fmt::Display for RdoError {
         write!(f, "{self:?}")
     }
 }
-impl std::error::Error for RdoError {}
+impl core::error::Error for RdoError {}
 impl From<std::collections::TryReserveError> for RdoError {
     fn from(e: std::collections::TryReserveError) -> Self {
         Self::Resource(e)
     }
+}
+/// Pulse-aware operation failure. Legacy entry points retain `RdoError`
+/// unchanged, including its exhaustive variants.
+#[derive(Debug)]
+pub enum PulseError {
+    /// Existing input, configuration or allocation failure.
+    Native(RdoError),
+    /// Caller cancellation or deadline, preserving its original reason.
+    Stopped(StopReason),
+}
+impl fmt::Display for PulseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Native(error) => error.fmt(f),
+            Self::Stopped(reason) => write!(f, "stopped: {reason}"),
+        }
+    }
+}
+impl core::error::Error for PulseError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Native(error) => Some(error),
+            Self::Stopped(_) => None,
+        }
+    }
+}
+impl From<RdoError> for PulseError {
+    fn from(error: RdoError) -> Self {
+        Self::Native(error)
+    }
+}
+impl From<StopReason> for PulseError {
+    fn from(reason: StopReason) -> Self {
+        Self::Stopped(reason)
+    }
+}
+impl AsStopReason for PulseError {
+    fn as_stop_reason(&self) -> Option<StopReason> {
+        match self {
+            Self::Stopped(reason) => Some(*reason),
+            Self::Native(_) => None,
+        }
+    }
+}
+pub type PulseResult<T> = Result<T, PulseError>;
+fn without_stop<T>(result: PulseResult<T>) -> RdoResult<T> {
+    match result {
+        Ok(value) => Ok(value),
+        Err(PulseError::Native(error)) => Err(error),
+        Err(PulseError::Stopped(_)) => unreachable!("NoPulse cannot request a stop"),
+    }
+}
+// Non-reporting callers keep their original pulse; Stages::new allocates even
+// for NoPulse/StopOnly in how-far 0.1.0, so planning must be bypassed completely.
+fn row_operation<T>(
+    pulse: &dyn Pulse,
+    label: &str,
+    rows: usize,
+    work: impl FnOnce(&dyn Pulse) -> PulseResult<T>,
+) -> PulseResult<T> {
+    if !pulse.may_report() {
+        return work(pulse);
+    }
+    let mut stages = Stages::new(
+        pulse,
+        &[PhaseSpec::new(label, 1, Total::Exact(rows as u64))],
+    );
+    let result = stages.run(work);
+    stages.complete(result)
+}
+fn finish_rows<T>(pace: Paced<'_>, result: PulseResult<T>) -> PulseResult<T> {
+    // Flush even on failure, but never replace a previously observed stop/error.
+    let finished = pace.finish().map_err(PulseError::from);
+    result.and_then(|value| finished.map(|()| value))
 }
 pub type RdoResult<T> = Result<T, RdoError>;
 
@@ -73,7 +151,7 @@ impl<'a> Planes<'a> {
         (self.width, self.height)
     }
     fn pixel(&self, x: usize, y: usize) -> [f32; 3] {
-        std::array::from_fn(|c| self.planes[c][y * self.strides[c] + x])
+        core::array::from_fn(|c| self.planes[c][y * self.strides[c] + x])
     }
 }
 fn geometry(w: usize, h: usize) -> RdoResult<()> {
@@ -154,8 +232,8 @@ impl<'a> JxlInput<'a> {
             ));
         }
         let scale = f64::from(viewing_intensity) * (255.0 / f64::from(source_intensity));
-        let transform = std::array::from_fn(|r| {
-            std::array::from_fn(|c| {
+        let transform = core::array::from_fn(|r| {
+            core::array::from_fn(|c| {
                 (scale
                     * (0..3)
                         .map(|k| BA_MATRIX[r][k] * JXL_INVERSE[k][c])
@@ -189,7 +267,7 @@ impl<'a> JxlInput<'a> {
             None => p,
             Some(a) => {
                 let u = uncube(p);
-                std::array::from_fn(|c| {
+                core::array::from_fn(|c| {
                     a[c][0] * u[0] + a[c][1] * u[1] + a[c][2] * u[2] + BA_BIAS[c]
                 })
             }
@@ -248,10 +326,10 @@ impl row_psycho::RowSource for JxlInput<'_> {
                 match (right, down) {
                     (Some(right), Some(down)) => {
                         let corner = self.pixel(x + 1, y + 1);
-                        std::array::from_fn(|c| (a[c] + right[c] + down[c] + corner[c]) * 0.25)
+                        core::array::from_fn(|c| (a[c] + right[c] + down[c] + corner[c]) * 0.25)
                     }
-                    (Some(right), None) => std::array::from_fn(|c| (a[c] + right[c]) * 0.5),
-                    (None, Some(down)) => std::array::from_fn(|c| (a[c] + down[c]) * 0.5),
+                    (Some(right), None) => core::array::from_fn(|c| (a[c] + right[c]) * 0.5),
+                    (None, Some(down)) => core::array::from_fn(|c| (a[c] + down[c]) * 0.5),
                     (None, None) => a,
                 }
             };
@@ -262,7 +340,7 @@ impl row_psycho::RowSource for JxlInput<'_> {
 
 pub(crate) fn raw_opsin_row(a: &[f32], blurred: &[f32], w: usize, cheap: bool, out: &mut [f32]) {
     for x in 0..w {
-        let v: [f32; 3] = std::array::from_fn(|c| {
+        let v: [f32; 3] = core::array::from_fn(|c| {
             let i = c * w + x;
             let adaptation = if cheap { a[i] } else { blurred[i] };
             let p = adaptation.max(BA_BIAS[c]).max(1e-4);
@@ -387,17 +465,25 @@ fn slice_bands(p: &psycho::PsychoImage, r: Rect) -> psycho::PsychoImage {
     }
 }
 impl CachedScale {
-    fn prepare(input: &dyn row_psycho::RowSource, factor: usize, config: RdoConfig) -> Self {
+    fn prepare(
+        input: &dyn row_psycho::RowSource,
+        factor: usize,
+        config: RdoConfig,
+        pace: &mut Paced<'_>,
+    ) -> PulseResult<Self> {
         let pool = image::BufferPool::with_capacity(0);
         let mut graph = row_psycho::Graph::new(input, factor, config.intensity_target);
-        let mut bands = graph.prepare(0, input.size().1.div_ceil(factor), &pool);
+        pace.check()?;
+        let mut bands =
+            graph.prepare_rows(0, input.size().1.div_ceil(factor), &pool, || pace.step(1))?;
+        pace.check()?;
         let mut mask = mask::precompute_reference_mask(&bands.hf, &bands.uhf, &pool);
         for c in 0..10 {
             plane_mut(&mut bands, c).freeze();
         }
         mask.mask.freeze();
         mask.blurred.freeze();
-        Self { bands, mask }
+        Ok(Self { bands, mask })
     }
     fn slice(&self, r: Rect) -> Self {
         Self {
@@ -421,25 +507,44 @@ pub struct MargarineRef {
 }
 impl MargarineRef {
     pub fn new(reference: JxlInput<'_>, config: RdoConfig) -> RdoResult<Self> {
+        without_stop(Self::new_with_pulse(reference, config, &NoPulse))
+    }
+    /// Prepare owned reference bands with completed-row progress and cooperative
+    /// cancellation in the frequency row walk. Units cover every active scale.
+    pub fn new_with_pulse(
+        reference: JxlInput<'_>,
+        config: RdoConfig,
+        pulse: &dyn Pulse,
+    ) -> PulseResult<Self> {
+        pulse.check()?;
         config.params()?;
         reference.admit(&config)?;
-        Self::prepare_source(&reference, config)
-    }
-    fn prepare_source(reference: &dyn row_psycho::RowSource, config: RdoConfig) -> RdoResult<Self> {
-        config.params()?;
         let (width, height) = reference.size();
         geometry(width, height)?;
         if width < 8 || height < 8 {
-            return Err(RdoError::InvalidInput("minimum size is 8 by 8"));
+            return Err(RdoError::InvalidInput("minimum size is 8 by 8").into());
         }
-        Ok(Self {
-            config,
-            cheap: reference.cheap(),
-            full: CachedScale::prepare(reference, 1, config),
-            half: (!config.single_resolution && width >= 15 && height >= 15)
-                .then(|| CachedScale::prepare(reference, 2, config)),
-            width,
-            height,
+        let half = !config.single_resolution && width >= 15 && height >= 15;
+        let rows = height + if half { height.div_ceil(2) } else { 0 };
+        row_operation(pulse, "prepare frequency rows", rows, |leaf| {
+            let mut pace = Paced::new(leaf, 32);
+            let result = (|| {
+                let full = CachedScale::prepare(&reference, 1, config, &mut pace)?;
+                let half = if half {
+                    Some(CachedScale::prepare(&reference, 2, config, &mut pace)?)
+                } else {
+                    None
+                };
+                Ok(Self {
+                    config,
+                    cheap: reference.cheap(),
+                    full,
+                    half,
+                    width,
+                    height,
+                })
+            })();
+            finish_rows(pace, result)
         })
     }
     pub fn size(&self) -> (usize, usize) {
@@ -449,7 +554,7 @@ impl MargarineRef {
         self.config
     }
     pub fn memory_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
+        core::mem::size_of::<Self>()
             + self.full.bands.byte_size()
             + self.full.mask.byte_size()
             + self
@@ -457,7 +562,7 @@ impl MargarineRef {
                 .as_ref()
                 .map_or(0, |s| s.bands.byte_size() + s.mask.byte_size())
             + 12 * (1 + usize::from(self.half.is_some()))
-                * (std::mem::size_of::<Vec<f32>>() + 2 * std::mem::size_of::<usize>())
+                * (core::mem::size_of::<Vec<f32>>() + 2 * core::mem::size_of::<usize>())
     }
     /// Conservative persistent cache estimate including backing metadata, excluding scratch.
     pub fn memory_estimate(w: usize, h: usize, config: RdoConfig) -> Option<usize> {
@@ -477,10 +582,10 @@ impl MargarineRef {
             })?
             .checked_mul(12)?;
         payload
-            .checked_add(std::mem::size_of::<Self>())?
+            .checked_add(core::mem::size_of::<Self>())?
             .checked_add(
                 12 * (1 + usize::from(half))
-                    * (std::mem::size_of::<Vec<f32>>() + 2 * std::mem::size_of::<usize>()),
+                    * (core::mem::size_of::<Vec<f32>>() + 2 * core::mem::size_of::<usize>()),
             )
     }
     pub fn validate_region(&self, r: Rect) -> RdoResult<()> {
@@ -521,46 +626,50 @@ impl MargarineRef {
         scratch: &mut MargarineScratch,
         maps: MapRequest,
     ) -> RdoResult<RdoEvaluation> {
+        without_stop(self.compare_with_pulse(r, candidate, scratch, maps, &NoPulse))
+    }
+    /// Compare a full frame or parent-cache rectangle, counting each completed
+    /// full/half-scale output row exactly once. Non-reporting pulses never plan.
+    pub fn compare_with_pulse(
+        &self,
+        r: Rect,
+        candidate: JxlInput<'_>,
+        scratch: &mut MargarineScratch,
+        maps: MapRequest,
+        pulse: &dyn Pulse,
+    ) -> PulseResult<RdoEvaluation> {
+        pulse.check()?;
         self.validate_region(r)?;
         if candidate.size() != (r.width, r.height) {
-            return Err(RdoError::DimensionMismatch);
-        }
-        candidate.admit(&self.config)?;
-        self.compare_source(r, &candidate, scratch, maps)
-    }
-    fn compare_source(
-        &self,
-        r: Rect,
-        input: &dyn row_psycho::RowSource,
-        scratch: &mut MargarineScratch,
-        maps: MapRequest,
-    ) -> RdoResult<RdoEvaluation> {
-        match self.compare_observed(r, input, scratch, maps, &mut || {
-            Ok::<_, std::convert::Infallible>(())
-        }) {
-            Ok(v) => Ok(v),
-            Err(ObservedError::Native(e)) => Err(e),
-            Err(ObservedError::Checkpoint(e)) => match e {},
-        }
-    }
-    pub(crate) fn compare_observed<E>(
-        &self,
-        r: Rect,
-        input: &dyn row_psycho::RowSource,
-        scratch: &mut MargarineScratch,
-        maps: MapRequest,
-        check: &mut impl FnMut() -> Result<(), E>,
-    ) -> Result<RdoEvaluation, ObservedError<E>> {
-        self.validate_region(r)?;
-        if input.size() != (r.width, r.height) {
             return Err(RdoError::DimensionMismatch.into());
         }
-        if input.cheap() != self.cheap {
+        candidate.admit(&self.config)?;
+        if candidate.cheap() != self.cheap {
             return Err(
                 RdoError::InvalidConfig("exact and experimental reference modes differ").into(),
             );
         }
-        check().map_err(ObservedError::Checkpoint)?;
+        let rows = r.height
+            + if self.half.is_some() {
+                r.height.div_ceil(2)
+            } else {
+                0
+            };
+        row_operation(pulse, "compare output rows", rows, |leaf| {
+            let mut pace = Paced::new(leaf, 32);
+            let result = self.compare_rows(r, &candidate, scratch, maps, &mut pace);
+            finish_rows(pace, result)
+        })
+    }
+    fn compare_rows(
+        &self,
+        r: Rect,
+        input: &dyn row_psycho::RowSource,
+        scratch: &mut MargarineScratch,
+        maps: MapRequest,
+        pace: &mut Paced<'_>,
+    ) -> PulseResult<RdoEvaluation> {
+        pace.check()?;
         let full = self.full.slice(r);
         let half = self.half.as_ref().map(|s| {
             s.slice(Rect {
@@ -587,9 +696,6 @@ impl MargarineRef {
         row.try_reserve_exact(r.width).map_err(RdoError::from)?;
         row.resize(r.width, 0.0);
         for y in 0..r.height {
-            if y.is_multiple_of(32) {
-                check().map_err(ObservedError::Checkpoint)?;
-            }
             row.copy_from_slice(full_stream.row(y));
             if let Some(sub) = &mut half_stream {
                 let sub = sub.row(y / 2);
@@ -604,6 +710,7 @@ impl MargarineRef {
             if let Some(map) = &mut map {
                 map.extend_from_slice(&row);
             }
+            pace.step(1 + u64::from(half_stream.is_some() && y.is_multiple_of(2)))?;
         }
         Ok(RdoEvaluation {
             norms: norms.finish(r.width * r.height),
@@ -611,15 +718,6 @@ impl MargarineRef {
             width: r.width,
             height: r.height,
         })
-    }
-}
-pub(crate) enum ObservedError<E> {
-    Native(RdoError),
-    Checkpoint(E),
-}
-impl<E> From<RdoError> for ObservedError<E> {
-    fn from(e: RdoError) -> Self {
-        Self::Native(e)
     }
 }
 struct ScaleWork {
@@ -734,7 +832,7 @@ fn combine_row(
             MASK_DC_Y_MUL as f32 / (MASK_DC_Y_SCALER as f32).mul_add(m[x], MASK_DC_Y_OFFSET as f32);
         let r_dc = GLOBAL_SCALE.mul_add(c_dc, GLOBAL_SCALE);
         let dc_maskval = r_dc * r_dc;
-        let [d0, d1, d2] = std::array::from_fn(|c| aa[c][x] - bb[c][x]);
+        let [d0, d1, d2] = core::array::from_fn(|c| aa[c][x] - bb[c][x]);
         let dc = (d0 * d0 * WMUL[6] as f32 * 1.0).mul_add(
             dc_maskval,
             (d1 * d1 * WMUL[7] as f32).mul_add(dc_maskval, d2 * d2 * WMUL[8] as f32 * dc_maskval),

@@ -12,7 +12,7 @@ path = "lib.rs"
 
 [features]
 jxl-rdo-bench = ["jxl-rdo", "dep:zenbench"]
-jxl-rdo = ["simd-malta", "row-malta"]
+jxl-rdo = ["simd-malta", "row-malta", "dep:how-far"]
 zenpsy = ["jxl-rdo", "dep:zenpsy-api", "dep:bytemuck"]
 default = ["rayon", "avx512", "research"]
 research = ["dep:zenstats", "dep:zensim", "dep:zenbench"]
@@ -55,8 +55,9 @@ reference-regions = ["refined2"]
 stable-peak = ["reference-regions"]
 
 [dependencies]
+how-far = { version = "0.1.0", default-features = false, optional = true }
 bytemuck = { version = "1.21", optional = true }
-zenpsy-api = { optional = true, git = "https://github.com/imazen/zenpixels", rev = "246b6db9a0221f6af575bf4f01b3b3403117bad7", default-features = false, features = ["implementer-helpers"] }
+zenpsy-api = { optional = true, git = "https://github.com/imazen/zenpixels", rev = "800574945c589b68b8c27d8693391f9a80217046", default-features = false, features = ["implementer-helpers"] }
 butteraugli = { git = "https://github.com/imazen/butteraugli", rev = "13c49cbcab6e2b2bb65f60e3cb28344463bacbf7", features = ["internals"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp"] }
 zenstats = { optional = true, git = "https://github.com/imazen/zenmetrics", rev = "0e44a266addae8aecfb02297214a8c491cce4967", default-features = false }
@@ -68,6 +69,9 @@ enough = "0.4.5"
 rayon = { version = "1.12.0", optional = true }
 zensim = { optional = true, git = "https://github.com/imazen/zensimx", rev = "ad18b444c27b1eb91731a18a09c272c85fc594da", default-features = false, features = ["avx512", "threads", "training", "custom-profiles"] }
 zenbench = { optional = true, git = "https://github.com/imazen/zenbench", rev = "1bf8a6509fce2ff4baddf1e2252639acd78d576c", default-features = false }
+
+[dev-dependencies]
+zenpsy-testkit = { git = "https://github.com/imazen/zenpixels", rev = "800574945c589b68b8c27d8693391f9a80217046", package = "zenpsy-testkit" }
 
 [lints.rust]
 unexpected_cfgs = { level = "allow", check-cfg = ['cfg(feature, values("avx512"))'] }

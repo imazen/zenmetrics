@@ -328,6 +328,20 @@ impl<'a> Graph<'a> {
         y1: usize,
         pool: &image::BufferPool,
     ) -> psycho::PsychoImage {
+        match self.prepare_rows(y0, y1, pool, || Ok::<_, core::convert::Infallible>(())) {
+            Ok(result) => result,
+            Err(error) => match error {},
+        }
+    }
+    /// Observe completed frequency rows without adding a progress dependency to
+    /// the canonical binaries. The caller owns reporting and cancellation.
+    pub(crate) fn prepare_rows<E>(
+        &mut self,
+        y0: usize,
+        y1: usize,
+        pool: &image::BufferPool,
+        mut row_done: impl FnMut() -> Result<(), E>,
+    ) -> Result<psycho::PsychoImage, E> {
         let w = self.nodes[self.output].width;
         let mut result = psycho::PsychoImage::from_pool(w, y1 - y0, pool);
         for y in y0..y1 {
@@ -343,8 +357,9 @@ impl<'a> Graph<'a> {
                     .row_mut(y - y0)
                     .copy_from_slice(&row[c * w..(c + 1) * w]);
             }
+            row_done()?;
         }
-        result
+        Ok(result)
     }
 }
 fn mirror(mut x: isize, size: usize) -> usize {

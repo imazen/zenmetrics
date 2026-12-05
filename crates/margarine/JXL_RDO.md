@@ -84,7 +84,7 @@ The frozen kernels retain their existing temporary-buffer allocation behavior.
 
 The `zenpsy::MargarineMetric` adapter implements Metric, owned PrepareReference,
 WarmReference and borrowing PrepareRegion. It uses zenpsy-api at
-`246b6db9a0221f6af575bf4f01b3b3403117bad7`, with `implementer-helpers`.
+`800574945c589b68b8c27d8693391f9a80217046`, with `implementer-helpers`.
 It accepts encoded RGB8 sRGB, packed f32 linear-sRGB, or independently strided
 f32 R/G/B planes. Packed extraction is explicit and fallible; planar ingress
 borrows native storage. Helpers refuse unsupported interpretation/orientation.
@@ -93,6 +93,35 @@ The five scalar keys are `max`, `p1`, `p2`, `p3`, `p6`; the sole map key is
 streamed rows. Cache memory estimates include persistent plane backing and
 wrapper metadata; peak candidate scratch is reported as unknown. Optional
 Rayon builds explicitly refuse thread-limit requests they cannot enforce.
+
+## Progress and cancellation
+
+`MargarineRef::new_with_pulse(input, config, pulse)` observes preparation's
+frequency row walk. `compare_with_pulse(rect, input, scratch, maps, pulse)`
+observes full-frame or parent-region scoring. Existing `new`, `compare` and
+`compare_region` use `NoPulse`, keeping their original `RdoError` surface. `PulseError::Stopped` retains `Cancelled` or
+`TimedOut`; the adapter forwards `EvalOpts::pulse()` to these native methods.
+
+Reporting calls declare one exact leaf with `height + ceil(height/2)` row units
+when the half scale is active, or `height` otherwise. Preparation counts each
+completed frequency row; scoring counts each output row at both scales, with
+reused half-scale rows counted once. Both score-only and diagnostic paths use
+the same counts. Paced batches of 32 units flush with `finish()` on success
+and failure; an earlier error keeps precedence over a later stop.
+
+Non-reporting calls bypass all library/adapter-owned phase planning and forward
+the original pulse. This avoids how-far 0.1.0's phase-planning allocations for
+`NoPulse` and `StopOnly`. Reporting one-shot adapter calls split reference and
+candidate phases before the exact native row leaf. Checked zenpsy-api wrappers
+own their separate admission/operation phases. Mask kernels and candidate-strip
+preprocessing retain their native call boundaries; this is cooperative
+cancellation, not a bound on any single kernel's runtime.
+
+The pinned zenpsy-testkit covers admission, preparation, maps, lending, regions
+and every discovered stop checkpoint with both reasons and real progress
+required. Native traces additionally assert exact row totals, including partial
+batches and single/multiresolution. A non-reporting sentinel panics on any split.
+Margarine's numerical parity and cache-concurrency tests remain independent.
 
 ## Measured experiment, 2026-12-04
 
@@ -146,10 +175,11 @@ retain all measured sizes, sample counts, means and medians. The source is
 benchmark wrapper recorded 0.33 GiB peak process RSS for the complete run;
 this is not a per-size memory curve. The measured executable SHA-256 was
 `591348810dcf3a0724587549b75221bf1d91cb1f58734b74db43bdbc5b6a8208`.
-Its native `rdo.rs` SHA-256, unchanged in the delivered source, is
+The measured native `rdo.rs` SHA-256 was
 `20844ad9ac6466d29227823e6c9aa2bf3dcf2b6e98b998b04f8ab39620b9d8a6`.
-The final harness only replaces an indexed fixture-construction loop with the
-same zipped sample traversal for lint compliance; timed native work is unchanged.
+Those measurements precede progress wiring. The delivered harness replaces an
+indexed fixture-construction loop with the same zipped sample traversal for lint
+compliance. Those historic timing records do not measure the pulse-aware entries.
 
 ## Reproduce
 

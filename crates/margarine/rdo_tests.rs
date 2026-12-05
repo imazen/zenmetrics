@@ -413,3 +413,45 @@ fn rejects_active_nonfinite_overflow_and_target_mismatch() {
     let xyb = JxlInput::jxl_xyb(input(&p, 8, 8).planes, 255.0, 1000.0, XybMode::Exact).unwrap();
     assert!(MargarineRef::new(xyb, RdoConfig::default()).is_err());
 }
+
+#[test]
+fn minimum_bottom_right_region_matches_independently_copied_parent_cache() {
+    let (_, pixels) = fixture(128, 96, 0);
+    let parent = MargarineRef::new(input(&pixels, 128, 96), RdoConfig::default()).unwrap();
+    let r = Rect {
+        x: 120,
+        y: 88,
+        width: 8,
+        height: 8,
+    };
+    let oracle = MargarineRef {
+        config: parent.config,
+        cheap: parent.cheap,
+        full: copy_scale(&parent.full, r),
+        half: parent.half.as_ref().map(|s| {
+            copy_scale(
+                s,
+                Rect {
+                    x: 60,
+                    y: 44,
+                    width: 4,
+                    height: 4,
+                },
+            )
+        }),
+        width: 8,
+        height: 8,
+    };
+    let (_, cand) = fixture(8, 8, 1);
+    let mut scratch = MargarineScratch::default();
+    for mode in [MapRequest::None, MapRequest::Diffmap] {
+        let expected = oracle
+            .compare(input(&cand, 8, 8), &mut scratch, mode)
+            .unwrap();
+        let actual = parent
+            .compare_region(r, input(&cand, 8, 8), &mut scratch, mode)
+            .unwrap();
+        assert_eq!(actual.norms, expected.norms);
+        assert_eq!(actual.diffmap, expected.diffmap);
+    }
+}
