@@ -255,6 +255,11 @@ Workspace conventions per the global rules:
 
 ## margarine
 
+- Wire exact row progress and cancellation through pulse-aware preparation and
+  scoring, bypass phase planning for non-reporting pulses, retain the legacy
+  native error surface, and adopt the pinned zenpsy-testkit contract/stop sweeps
+  (`b08f2b4f`). Canonical ingress and metric arithmetic remain unchanged.
+
 - Add the unpublished opt-in JXL-RDO library: direct strided linear-RGB and
   standard JXL-XYB cube+A ingress, cached reference bands/masks, actual parent
   regions, streaming five-norm score-only output, and the pinned zenpsy-api
