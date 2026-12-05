@@ -1,0 +1,500 @@
+use super::*;
+use api::zenpixels::*;
+use how_far::{AsStopReason, Pulse, Report, Stop, StopReason};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use zenpsy_testkit::{
+    MetricProfile, assert_conformance, check_metric, check_prepared, check_regions, pulse,
+};
+fn packed(data: &[u8], w: usize, h: usize) -> FrameView<'_> {
+    FrameView::Packed(PixelView::new(data, w as u32, h as u32, w * 3, &formats::RGB8_SRGB).unwrap())
+}
+fn planar(p: &[Vec<f32>; 3], w: usize, h: usize, strides: [usize; 3]) -> FrameView<'_> {
+    let planes = [0, 1, 2].map(|c| {
+        PlaneView::from_samples_strided(
+            &p[c],
+            w as u32,
+            h as u32,
+            SampleStride(strides[c]),
+            PlaneFormat::new(
+                [PlaneRole::R, PlaneRole::G, PlaneRole::B][c],
+                SampleType::F32,
+            ),
+        )
+        .unwrap()
+    });
+    FrameView::Planar(
+        PlanarView::new(w as u32, h as u32, &planes)
+            .unwrap()
+            .with_color(ColorSpace::LINEAR_SRGB),
+    )
+}
+fn values(a: &impl Evaluation) -> Vec<(String, f64)> {
+    a.scores().map(|s| (s.spec.key().into(), s.value)).collect()
+}
+fn kind<T>(r: MetricResult<T>) -> ErrorKind {
+    match r {
+        Err(e) => {
+            assert_eq!(e.error().metric(), Some(FAMILY));
+            e.error().kind()
+        }
+        Ok(_) => panic!("expected error"),
+    }
+}
+#[test]
+fn packed_and_independently_strided_planar_match_native_and_owned_cache() {
+    let (w, h) = (33, 153);
+    let (a, pa) = crate::rdo::tests::fixture(w, h, 0);
+    let (b, pb) = crate::rdo::tests::fixture(w, h, 1);
+    let pads = |p: &[Vec<f32>; 3]| {
+        std::array::from_fn(|c| {
+            let mut data = vec![f32::NAN; (w + c + 2) * h];
+            for y in 0..h {
+                data[y * (w + c + 2)..y * (w + c + 2) + w]
+                    .copy_from_slice(&p[c][y * w..(y + 1) * w]);
+            }
+            data
+        })
+    };
+    let aa = pads(&pa);
+    let bb = pads(&pb);
+    let mut metric = MargarineMetric::default();
+    let opts = EvalOpts::new().with_map("diffmap");
+    let cold = api::score(&mut metric, &packed(&a, w, h), &packed(&b, w, h), opts).unwrap();
+    let plan = api::score(
+        &mut metric,
+        &planar(&aa, w, h, [w + 2, w + 3, w + 4]),
+        &planar(&bb, w, h, [w + 2, w + 3, w + 4]),
+        opts,
+    )
+    .unwrap();
+    assert_eq!(values(&cold), values(&plan));
+    assert_eq!(
+        values(&cold)
+            .iter()
+            .map(|s| s.0.as_str())
+            .collect::<Vec<_>>(),
+        ["max", "p1", "p2", "p3", "p6"]
+    );
+    for y in 0..h {
+        assert_eq!(
+            cold.maps().next().unwrap().f32_row(y as u32),
+            plan.maps().next().unwrap().f32_row(y as u32)
+        );
+    }
+    let mut prepared = {
+        let factory = MargarineMetric::default();
+        let source = a.clone();
+        api::prepare_reference(&factory, &packed(&source, w, h), EvalOpts::new()).unwrap()
+    };
+    assert!(prepared.is_deterministic());
+    let score = prepared.score(&packed(&b, w, h), EvalOpts::new()).unwrap();
+    assert_eq!(values(&score), values(&cold));
+    assert_eq!(score.maps().count(), 0);
+    prepared.release_scratch();
+    assert_eq!(
+        values(&prepared.score(&packed(&b, w, h), opts).unwrap()),
+        values(&cold)
+    );
+    let estimate = metric.reference_memory(w as u32, h as u32).unwrap();
+    let owned = metric
+        .warm_reference(&packed(&a, w, h), EvalOpts::new())
+        .unwrap();
+    assert!(estimate.persistent_bytes >= owned.reference.memory_bytes() as u64);
+    assert!(estimate.eval_scratch_bytes.is_none());
+}
+#[test]
+fn adapter_regions_borrow_parent_and_match_native_region_scores() {
+    let (w, h) = (65, 77);
+    let (a, _) = crate::rdo::tests::fixture(w, h, 0);
+    let factory = MargarineMetric::default();
+    let parent = factory
+        .warm_reference(&packed(&a, w, h), EvalOpts::new())
+        .unwrap();
+    let r = Rect {
+        x: 2,
+        y: 4,
+        width: 17,
+        height: 19,
+    };
+    let (b, _) = crate::rdo::tests::fixture(r.width, r.height, 1);
+    let mut region = parent
+        .warm_region(PixelRect::new(2, 4, 17, 19), EvalOpts::new())
+        .unwrap();
+    assert!(std::ptr::eq(region.parent, &parent.reference));
+    let got = region
+        .evaluate(
+            &packed(&b, r.width, r.height),
+            EvalOpts::new().with_map("diffmap"),
+        )
+        .unwrap();
+    let native = with_input(&packed(&b, r.width, r.height), EvalOpts::new(), |input| {
+        parent
+            .reference
+            .compare_region(
+                r,
+                input,
+                &mut MargarineScratch::default(),
+                NativeMaps::Diffmap,
+            )
+            .map_err(super::native)
+    })
+    .unwrap();
+    assert_eq!(values(&got), values(&assessment(native).unwrap()));
+    assert_eq!(
+        kind(parent.warm_region(PixelRect::new(1, 0, 17, 19), EvalOpts::new())),
+        ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        kind(parent.warm_region(PixelRect::new(u32::MAX, 0, 17, 19), EvalOpts::new())),
+        ErrorKind::InvalidInput
+    );
+    let checked = api::prepare_reference(&factory, &packed(&a, w, h), EvalOpts::new()).unwrap();
+    let mut child = checked
+        .prepare_region(PixelRect::new(2, 4, 17, 19), EvalOpts::new())
+        .unwrap();
+    assert_eq!(
+        values(&child.score(&packed(&b, 17, 19), EvalOpts::new()).unwrap()),
+        values(&got)
+    );
+    assert_eq!(
+        parent.region_memory(17, 19).unwrap().persistent_bytes,
+        std::mem::size_of::<MargarineRegion<'_>>() as u64
+    );
+}
+// Generic admission, maps, owned preparation and lending contracts live in
+// the shared testkit; keep only Margarine-specific error detail here.
+#[test]
+fn native_nonfinite_error_keeps_family_detail_and_trace() {
+    let (_, mut p) = crate::rdo::tests::fixture(8, 8, 0);
+    p[1][7] = f32::NAN;
+    let err = MargarineMetric::default()
+        .warm_reference(&planar(&p, 8, 8, [8; 3]), EvalOpts::new())
+        .err()
+        .unwrap();
+    assert_eq!(err.error().kind(), ErrorKind::InvalidInput);
+    assert_eq!(err.error().metric(), Some(FAMILY));
+    assert!(err.error().detail().is_some());
+    assert!(err.frames().next().is_some());
+}
+fn profile() -> MetricProfile {
+    MetricProfile::new()
+        .with_min_size((8, 8))
+        .with_inputs(true, true, true)
+        .with_primary_map(Some("diffmap"))
+        .with_scalar_keys(&["max", "p1", "p2", "p3", "p6"])
+        .with_max_threads(Some(!cfg!(feature = "rayon")))
+        .with_deterministic(true)
+        .with_sample_size((128, 96))
+        .with_regions(vec![
+            PixelRect::new(0, 0, 128, 96),
+            PixelRect::new(2, 4, 17, 19),
+            PixelRect::new(120, 88, 8, 8),
+        ])
+        .with_invalid_regions(vec![
+            PixelRect::new(1, 0, 17, 19),
+            PixelRect::new(0, 1, 17, 19),
+        ])
+}
+#[test]
+fn shared_metric_preparation_and_region_contracts() {
+    let mut metric = MargarineMetric::default();
+    assert_conformance(check_metric(&mut metric, &profile()));
+    assert_conformance(check_prepared(&mut metric, &profile()));
+    assert_conformance(check_regions(&metric, &profile()));
+}
+#[test]
+fn shared_pulse_contracts_require_real_progress_at_every_checkpoint() {
+    // Tall enough to exercise multiple row checkpoints, with a half scale and
+    // a non-multiple-of-32 tail. Every discovered checkpoint is swept, unsampled.
+    let p = profile()
+        .with_sample_size((33, 73))
+        .with_regions(vec![PixelRect::new(2, 4, 17, 19)]);
+    let limits = pulse::Limits::new(512, 4096).with_require_progress(true);
+    assert_conformance(pulse::check_metric_pulse(
+        MargarineMetric::default,
+        &p,
+        limits,
+    ));
+    assert_conformance(pulse::check_prepare_and_score_pulse(
+        MargarineMetric::default,
+        &p,
+        limits,
+    ));
+    assert_conformance(pulse::check_region_pulse(
+        MargarineMetric::default,
+        &p,
+        limits,
+    ));
+}
+#[test]
+fn native_row_totals_and_stop_sweeps_include_each_active_scale() {
+    let (_, a) = crate::rdo::tests::fixture(33, 73, 0);
+    let (_, b) = crate::rdo::tests::fixture(33, 73, 1);
+    let input = |p| JxlInput::jxlrgb(Planes::new(p, 33, 73, [33; 3]).unwrap());
+    let (_, crop) = crate::rdo::tests::fixture(17, 19, 1);
+    let crop =
+        JxlInput::jxlrgb(Planes::new(crop.each_ref().map(Vec::as_slice), 17, 19, [17; 3]).unwrap());
+    for single in [false, true] {
+        let config = RdoConfig {
+            single_resolution: single,
+            ..RdoConfig::default()
+        };
+        let parent = MargarineRef::new(input(a.each_ref().map(Vec::as_slice)), config).unwrap();
+        for (operation, maps) in [
+            ("prepare", NativeMaps::None),
+            ("score", NativeMaps::None),
+            ("score", NativeMaps::Diffmap),
+            ("region", NativeMaps::None),
+            ("region", NativeMaps::Diffmap),
+        ] {
+            let height: u64 = if operation == "region" { 19 } else { 73 };
+            let rows = height + if single { 0 } else { height.div_ceil(2) };
+            let checkpoints = core::cell::Cell::new(0);
+            assert_conformance(pulse::check_checkpoints(
+                pulse::Limits::new(512, 4096).with_require_progress(true),
+                |p| match operation {
+                    "prepare" => MargarineRef::new_with_pulse(
+                        input(a.each_ref().map(Vec::as_slice)),
+                        config,
+                        p,
+                    )
+                    .map(|_| ()),
+                    "score" => parent
+                        .compare_with_pulse(
+                            Rect {
+                                x: 0,
+                                y: 0,
+                                width: 33,
+                                height: 73,
+                            },
+                            input(b.each_ref().map(Vec::as_slice)),
+                            &mut MargarineScratch::default(),
+                            maps,
+                            p,
+                        )
+                        .map(|_| ()),
+                    _ => parent
+                        .compare_with_pulse(
+                            Rect {
+                                x: 2,
+                                y: 4,
+                                width: 17,
+                                height: 19,
+                            },
+                            crop,
+                            &mut MargarineScratch::default(),
+                            maps,
+                            p,
+                        )
+                        .map(|_| ()),
+                },
+                AsStopReason::as_stop_reason,
+                |case, trace| {
+                    match case {
+                        pulse::Case::Uninterrupted => {
+                            let mut pending = vec![trace.progress.as_ref().unwrap()];
+                            let mut leaves = Vec::new();
+                            while let Some(node) = pending.pop() {
+                                if node.children.is_empty() {
+                                    leaves.push(node);
+                                } else {
+                                    pending.extend(&node.children);
+                                }
+                            }
+                            assert_eq!(leaves.len(), 1);
+                            assert_eq!(leaves[0].total, how_far::Total::Exact(rows));
+                            assert_eq!(leaves[0].completed, rows);
+                        }
+                        pulse::Case::StopAt { checkpoint, .. } => {
+                            checkpoints.set(checkpoints.get().max(checkpoint + 1));
+                            if operation == "prepare" && checkpoint == 2 {
+                                // This stop must happen in the frequency row walk,
+                                // after the first batch, before all 73 rows finish.
+                                assert_eq!(
+                                    trace.progress.as_ref().unwrap().children[0].completed,
+                                    32
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                    Ok(())
+                },
+            ));
+            eprintln!(
+                "native {operation} {maps:?} single_resolution={single}: {} discovered checkpoints; {rows} exact row units",
+                checkpoints.get()
+            );
+        }
+    }
+}
+/// Stop-only sentinel: any phase planning by library/adapter-owned code panics.
+struct SilentPulse {
+    calls: AtomicUsize,
+    stop_at: Option<(usize, StopReason)>,
+}
+impl Stop for SilentPulse {
+    fn check(&self) -> Result<(), StopReason> {
+        let index = self.calls.fetch_add(1, Ordering::Relaxed);
+        match self.stop_at {
+            Some((at, reason)) if at == index => Err(reason),
+            _ => Ok(()),
+        }
+    }
+}
+impl Report for SilentPulse {
+    fn advance(&self, _: u64) {}
+    fn may_report(&self) -> bool {
+        false
+    }
+}
+impl Pulse for SilentPulse {
+    fn split(
+        &self,
+        _: how_far::Execution,
+        _: &[how_far::PhaseSpec<'_>],
+    ) -> Result<Vec<how_far::Child<'_>>, how_far::PlanError> {
+        panic!("non-reporting pulse must never plan phases");
+    }
+}
+fn sweep_silent<E: core::fmt::Debug>(
+    name: &str,
+    mut run: impl FnMut(&dyn Pulse) -> Result<(), E>,
+    classify: impl Fn(&E) -> Option<StopReason>,
+) {
+    let quiet = SilentPulse {
+        calls: AtomicUsize::new(0),
+        stop_at: None,
+    };
+    run(&quiet).unwrap();
+    let count = quiet.calls.load(Ordering::Relaxed);
+    assert!(count > 0);
+    for at in 0..count {
+        for reason in [StopReason::Cancelled, StopReason::TimedOut] {
+            let quiet = SilentPulse {
+                calls: AtomicUsize::new(0),
+                stop_at: Some((at, reason)),
+            };
+            let result = run(&quiet);
+            let err = result.expect_err("injected stop must propagate");
+            assert_eq!(classify(&err), Some(reason), "{name} checkpoint {at}");
+        }
+    }
+    eprintln!("non-reporting {name}: {count} discovered checkpoints, no phase planning");
+}
+#[test]
+fn non_reporting_pulse_never_plans_and_keeps_both_stop_reasons() {
+    let (a, pa) = crate::rdo::tests::fixture(33, 73, 0);
+    let (b, pb) = crate::rdo::tests::fixture(33, 73, 1);
+    let (_, crop) = crate::rdo::tests::fixture(17, 19, 1);
+    let inp = |p| JxlInput::jxlrgb(Planes::new(p, 33, 73, [33; 3]).unwrap());
+    let r = Rect {
+        x: 2,
+        y: 4,
+        width: 17,
+        height: 19,
+    };
+    let native =
+        MargarineRef::new(inp(pa.each_ref().map(Vec::as_slice)), RdoConfig::default()).unwrap();
+    sweep_silent(
+        "native prepare",
+        |pulse| {
+            MargarineRef::new_with_pulse(
+                inp(pa.each_ref().map(Vec::as_slice)),
+                RdoConfig::default(),
+                pulse,
+            )
+            .map(|_| ())
+        },
+        AsStopReason::as_stop_reason,
+    );
+    for maps in [NativeMaps::None, NativeMaps::Diffmap] {
+        sweep_silent(
+            "native full",
+            |pulse| {
+                native
+                    .compare_with_pulse(
+                        Rect {
+                            x: 0,
+                            y: 0,
+                            width: 33,
+                            height: 73,
+                        },
+                        inp(pb.each_ref().map(Vec::as_slice)),
+                        &mut MargarineScratch::default(),
+                        maps,
+                        pulse,
+                    )
+                    .map(|_| ())
+            },
+            AsStopReason::as_stop_reason,
+        );
+        sweep_silent(
+            "native region",
+            |pulse| {
+                native
+                    .compare_with_pulse(
+                        r,
+                        JxlInput::jxlrgb(
+                            Planes::new(crop.each_ref().map(Vec::as_slice), 17, 19, [17; 3])
+                                .unwrap(),
+                        ),
+                        &mut MargarineScratch::default(),
+                        maps,
+                        pulse,
+                    )
+                    .map(|_| ())
+            },
+            AsStopReason::as_stop_reason,
+        );
+    }
+    let factory = MargarineMetric::default();
+    sweep_silent(
+        "adapter prepare",
+        |pulse| {
+            factory
+                .warm_reference(&packed(&a, 33, 73), EvalOpts::new().with_pulse(pulse))
+                .map(|_| ())
+        },
+        api::stop_reason,
+    );
+    for opts in [EvalOpts::new(), EvalOpts::new().with_map("diffmap")] {
+        sweep_silent(
+            "adapter one-shot",
+            |pulse| {
+                MargarineMetric::default()
+                    .evaluate(
+                        &packed(&a, 33, 73),
+                        &packed(&b, 33, 73),
+                        opts.with_pulse(pulse),
+                    )
+                    .map(|_| ())
+            },
+            api::stop_reason,
+        );
+        let mut parent = factory
+            .warm_reference(&packed(&a, 33, 73), EvalOpts::new())
+            .unwrap();
+        sweep_silent(
+            "adapter full",
+            |pulse| {
+                parent
+                    .evaluate(&packed(&b, 33, 73), opts.with_pulse(pulse))
+                    .map(|_| ())
+            },
+            api::stop_reason,
+        );
+        let (region_b, _) = crate::rdo::tests::fixture(17, 19, 1);
+        sweep_silent(
+            "adapter region",
+            |pulse| {
+                let mut region =
+                    parent.warm_region(PixelRect::new(2, 4, 17, 19), opts.with_pulse(pulse))?;
+                region
+                    .evaluate(&packed(&region_b, 17, 19), opts.with_pulse(pulse))
+                    .map(|_| ())
+            },
+            api::stop_reason,
+        );
+    }
+}

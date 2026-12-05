@@ -97,6 +97,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "critical-section"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
+
+[[package]]
 name = "crossbeam-deque"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -129,9 +135,9 @@ checksum = "252afb9ae5eaa683babdc6a068b3f5726eb19e05070c731f9b2a23a7c3e8ed34"
 
 [[package]]
 name = "enough"
-version = "0.4.4"
+version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8e1bd41ecce82c300d0c84fa35b080fa6db50a5398b18f1abf0357bb067549e"
+checksum = "877362cb7b70d1c617f0cd3c67708bd58d894a86af5104018e2c10ebaee3c02f"
 
 [[package]]
 name = "errno"
@@ -171,6 +177,36 @@ checksum = "7e72ed92b67c146290f88e9c89d60ca163ea417a446f61ffd7b72df3e7f1dfd5"
 dependencies = [
  "rustix",
  "windows-sys",
+]
+
+[[package]]
+name = "how-far"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "090dfeab9752b8574ff7b6fcfc96af46f4e4fc5b2cd0a3462e6d419b076eb7d1"
+dependencies = [
+ "enough",
+]
+
+[[package]]
+name = "how-far-along"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "341fd592ab88e539e66604194e7bdeabd057bb13ab7227ef1f6c929617d70da9"
+dependencies = [
+ "critical-section",
+ "enough",
+ "how-far",
+]
+
+[[package]]
+name = "how-far-really"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b9972a73c90b26b7682b067a5b4a34f679ea79f5845a20c1f11df03432a6aa1"
+dependencies = [
+ "how-far",
+ "how-far-along",
 ]
 
 [[package]]
@@ -252,13 +288,17 @@ version = "0.0.0"
 dependencies = [
  "archmage",
  "butteraugli",
+ "bytemuck",
  "enough",
+ "how-far",
  "image",
  "imgref",
  "magetypes",
  "rayon",
  "rgb",
  "zenbench",
+ "zenpsy-api",
+ "zenpsy-testkit",
  "zensim",
  "zenstats",
 ]
@@ -743,6 +783,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenpixels"
+version = "0.5.0"
+source = "git+https://github.com/imazen/zenpixels?rev=800574945c589b68b8c27d8693391f9a80217046#800574945c589b68b8c27d8693391f9a80217046"
+dependencies = [
+ "bytemuck",
+ "whereat",
+]
+
+[[package]]
 name = "zenpredict"
 version = "0.2.0"
 source = "git+https://github.com/imazen/zenanalyze?rev=05de3cbc44b19d8769077d99710b0146c761d6df#05de3cbc44b19d8769077d99710b0146c761d6df"
@@ -751,6 +800,30 @@ dependencies = [
  "bytemuck",
  "libm",
  "lz4_flex",
+]
+
+[[package]]
+name = "zenpsy-api"
+version = "0.1.0"
+source = "git+https://github.com/imazen/zenpixels?rev=800574945c589b68b8c27d8693391f9a80217046#800574945c589b68b8c27d8693391f9a80217046"
+dependencies = [
+ "how-far",
+ "whereat",
+ "zenpixels 0.5.0",
+]
+
+[[package]]
+name = "zenpsy-testkit"
+version = "0.1.0"
+source = "git+https://github.com/imazen/zenpixels?rev=800574945c589b68b8c27d8693391f9a80217046#800574945c589b68b8c27d8693391f9a80217046"
+dependencies = [
+ "bytemuck",
+ "how-far",
+ "how-far-along",
+ "how-far-really",
+ "whereat",
+ "zenpixels 0.5.0",
+ "zenpsy-api",
 ]
 
 [[package]]
@@ -767,7 +840,7 @@ dependencies = [
  "safe_unaligned_simd",
  "whereat",
  "zenblend",
- "zenpixels",
+ "zenpixels 0.2.16",
 ]
 
 [[package]]

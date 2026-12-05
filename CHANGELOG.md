@@ -253,6 +253,20 @@ Workspace conventions per the global rules:
 
 - Add archive-bound, non-installable exact-steering smoke transport and per-smoke GNU time receipts; registered fit execution is unchanged.
 
+## margarine
+
+- Wire exact row progress and cancellation through pulse-aware preparation and
+  scoring, bypass phase planning for non-reporting pulses, retain the legacy
+  native error surface, and adopt the pinned zenpsy-testkit contract/stop sweeps
+  (`b08f2b4f`). Canonical ingress and metric arithmetic remain unchanged.
+
+- Add the unpublished opt-in JXL-RDO library: direct strided linear-RGB and
+  standard JXL-XYB cube+A ingress, cached reference bands/masks, actual parent
+  regions, streaming five-norm score-only output, and the pinned zenpsy-api
+  adapter (`19dcb3d3`). The separate local-adaptation experiment retains its
+  measured errors and timings in `crates/margarine/JXL_RDO.md`; no canonical
+  speed win or corpus qualification is claimed.
+
 ## zenmetrics-pyiqa-ports
 
 ### Added
