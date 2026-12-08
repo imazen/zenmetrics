@@ -26,6 +26,7 @@ std = ["zenmetrics-abstractions/std", "zenmetrics-math/std"]
 # Allocator-only build. `alloc` is implied — kept as a feature to
 # make intent explicit. no_std + alloc is the minimum target.
 alloc = []
+zenpsy = ["dep:zenpsy-api"]
 # Rayon-backed per-band parallelism. Implies std (rayon requires std).
 parallel = ["std", "dep:rayon"]
 # `zenpixels` integration smoke (scoring direct from `PixelLayout`).
@@ -57,12 +58,15 @@ magetypes = { workspace = true }
 # preset registry (src/presets.rs).
 serde_json = { workspace = true }
 rayon = { version = "1.10", optional = true }
+zenpsy-api = { path = "../../../zenpixels/zenpsy-api", version = "0.1.0", default-features = false, features = ["implementer-helpers"], optional = true }
 zenpixels = { version = ">=0.2.11, <0.4.0", default-features = false, features = ["std"] }
 zenmetrics-abstractions = { path = "../zenmetrics-abstractions", default-features = false }
 zenpixels-convert = { version = ">=0.2.11, <0.4.0", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 zenbench = "0.1.7"
+allocation-counter = "0.8.1"
+zenpsy-testkit = { path = "../../../zenpixels/zenpsy-testkit" }
 # DEV-only: lets the bench disable the baseline SIMD token so the "scalar"
 # arm is real. Feature unification keeps this to test/bench builds.
 archmage = { workspace = true, features = ["testable_dispatch"] }

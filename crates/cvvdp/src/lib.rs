@@ -95,6 +95,8 @@ pub mod kernels;
 // Composed scalar reference pipeline (canonical "no GPU" impl).
 pub mod host_scalar;
 pub mod incremental;
+#[cfg(feature = "zenpsy")]
+pub mod zenpsy;
 
 mod color;
 #[allow(dead_code)]

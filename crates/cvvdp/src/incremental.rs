@@ -2073,9 +2073,11 @@ impl IncrementalState {
         rect0: Rect,
         mut checkpoint: Option<&mut Checkpoint>,
     ) {
+        const MAX_LEVELS: usize = 32;
         let n_levels = self.levels.len();
-        let mut dirty_rects = Vec::with_capacity(n_levels);
-        dirty_rects.push(rect0);
+        assert!(n_levels <= MAX_LEVELS);
+        let mut dirty_rects = [Rect::new(0, 0, 0, 0); MAX_LEVELS];
+        dirty_rects[0] = rect0;
 
         // Step 1: reduce DKL pyramid levels 1..n_levels on dirty footprints.
         for k in 1..n_levels {
@@ -2101,7 +2103,7 @@ impl IncrementalState {
                     );
                 }
             }
-            dirty_rects.push(dr);
+            dirty_rects[k] = dr;
         }
 
         let mask_c_lin = powf_const(10.0, MASK_C);
@@ -2484,14 +2486,14 @@ impl IncrementalState {
             level.recompute_band_sum();
         }
 
-        // Step 3: pool updated band sums into CvvdpScore.
-        let mut band_sums = Vec::with_capacity(n_levels);
-        let mut band_pixels = Vec::with_capacity(n_levels);
-        for level in &self.levels {
-            band_sums.push(level.band_sum);
-            band_pixels.push(level.w * level.h);
+        // Step 3: pool updated band sums into CvvdpScore (stack-only, 0 allocs).
+        let mut band_sums = [[0.0f64; 3]; MAX_LEVELS];
+        let mut band_pixels = [0usize; MAX_LEVELS];
+        for (k, level) in self.levels.iter().enumerate() {
+            band_sums[k] = level.band_sum;
+            band_pixels[k] = level.w * level.h;
         }
-        self.score = pool_band_l2_sums(&band_sums, &band_pixels);
+        self.score = pool_band_l2_sums(&band_sums[..n_levels], &band_pixels[..n_levels]);
     }
 }
 
