@@ -585,6 +585,339 @@ fn reduce_rect(
     }
 }
 
+#[archmage::attune(_*_t, +v4x(cfg(avx512)), define(f32x8))]
+fn expand_v_even_inner(token: Token, prev: &[f32], cur: &[f32], next: &[f32], out: &mut [f32]) {
+    let n = out.len();
+    let full = n & !7;
+    let c01 = f32x8::splat_t(token, 0.1);
+    let c08 = f32x8::splat_t(token, 0.8);
+    let mut i = 0;
+    while i < full {
+        let vp = f32x8::from_slice_t(token, &prev[i..i + 8]);
+        let vc = f32x8::from_slice_t(token, &cur[i..i + 8]);
+        let vn = f32x8::from_slice_t(token, &next[i..i + 8]);
+        let res = c01.mul_add(vp + vn, c08 * vc);
+        out[i..i + 8].copy_from_slice(&res.to_array());
+        i += 8;
+    }
+    while i < n {
+        out[i] = 0.1 * (prev[i] + next[i]) + 0.8 * cur[i];
+        i += 1;
+    }
+}
+
+#[inline]
+fn expand_v_even(prev: &[f32], cur: &[f32], next: &[f32], out: &mut [f32]) {
+    archmage::attuned!(
+        expand_v_even_inner(prev, cur, next, out),
+        [_v4x(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
+    );
+}
+
+#[archmage::attune(_*_t, +v4x(cfg(avx512)), define(f32x8))]
+fn expand_v_odd_inner(token: Token, cur: &[f32], next: &[f32], out: &mut [f32]) {
+    let n = out.len();
+    let full = n & !7;
+    let half = f32x8::splat_t(token, 0.5);
+    let mut i = 0;
+    while i < full {
+        let vc = f32x8::from_slice_t(token, &cur[i..i + 8]);
+        let vn = f32x8::from_slice_t(token, &next[i..i + 8]);
+        let res = half * (vc + vn);
+        out[i..i + 8].copy_from_slice(&res.to_array());
+        i += 8;
+    }
+    while i < n {
+        out[i] = 0.5 * (cur[i] + next[i]);
+        i += 1;
+    }
+}
+
+#[inline]
+fn expand_v_odd(cur: &[f32], next: &[f32], out: &mut [f32]) {
+    archmage::attuned!(
+        expand_v_odd_inner(cur, next, out),
+        [_v4x(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
+    );
+}
+
+#[archmage::attune(_*_t, +v4x(cfg(avx512)), define(f32x8))]
+fn expand_h_pairs_inner(token: Token, v: &[f32], base_j: usize, pairs: usize, out: &mut [f32]) {
+    let c01 = f32x8::splat_t(token, 0.1);
+    let c08 = f32x8::splat_t(token, 0.8);
+    let half = f32x8::splat_t(token, 0.5);
+    let full = pairs & !7;
+    let mut k = 0;
+    while k < full {
+        let j = base_j + k;
+        let vp = f32x8::from_slice_t(token, &v[j - 1..j + 7]);
+        let vc = f32x8::from_slice_t(token, &v[j..j + 8]);
+        let vn = f32x8::from_slice_t(token, &v[j + 1..j + 9]);
+        let ev = c01.mul_add(vp + vn, c08 * vc).to_array();
+        let od = (half * (vc + vn)).to_array();
+        let o = &mut out[2 * k..2 * k + 16];
+        o[0] = ev[0];
+        o[1] = od[0];
+        o[2] = ev[1];
+        o[3] = od[1];
+        o[4] = ev[2];
+        o[5] = od[2];
+        o[6] = ev[3];
+        o[7] = od[3];
+        o[8] = ev[4];
+        o[9] = od[4];
+        o[10] = ev[5];
+        o[11] = od[5];
+        o[12] = ev[6];
+        o[13] = od[6];
+        o[14] = ev[7];
+        o[15] = od[7];
+        k += 8;
+    }
+    while k < pairs {
+        let j = base_j + k;
+        let vc = v[j];
+        let vn = v[j + 1];
+        out[2 * k] = 0.1 * (v[j - 1] + vn) + 0.8 * vc;
+        out[2 * k + 1] = 0.5 * (vc + vn);
+        k += 1;
+    }
+}
+
+#[inline]
+fn expand_h_pairs(v: &[f32], base_j: usize, pairs: usize, out: &mut [f32]) {
+    archmage::attuned!(
+        expand_h_pairs_inner(v, base_j, pairs, out),
+        [_v4x(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
+    );
+}
+
+#[archmage::attune(_*_t, +v4x(cfg(avx512)), define(f32x8))]
+#[allow(clippy::too_many_arguments)]
+fn compute_tp_and_mask_inner(
+    token: Token,
+    fine: &[f32],
+    exp_c: &[f32],
+    exp_l: &[f32],
+    sens: &[f32],
+    rp: &[f32],
+    mask_out: &mut [f32],
+) {
+    let n = mask_out.len();
+    let full = n & !7;
+    let min_l = f32x8::splat_t(token, 0.01);
+    let lo = f32x8::splat_t(token, -1000.0);
+    let hi = f32x8::splat_t(token, 1000.0);
+    let mut i = 0;
+    while i < full {
+        let lb = f32x8::from_slice_t(token, &exp_l[i..i + 8]).max(min_l);
+        let diff = f32x8::from_slice_t(token, &fine[i..i + 8])
+            - f32x8::from_slice_t(token, &exp_c[i..i + 8]);
+        let tp = (diff / lb).clamp(lo, hi) * f32x8::from_slice_t(token, &sens[i..i + 8]);
+        let m = tp
+            .abs()
+            .min(f32x8::from_slice_t(token, &rp[i..i + 8]).abs());
+        mask_out[i..i + 8].copy_from_slice(&m.to_array());
+        i += 8;
+    }
+    while i < n {
+        let lb = exp_l[i].max(0.01);
+        let tp = ((fine[i] - exp_c[i]) / lb).clamp(-1000.0, 1000.0) * sens[i];
+        mask_out[i] = tp.abs().min(rp[i].abs());
+        i += 1;
+    }
+}
+
+#[inline]
+fn compute_tp_and_mask(
+    fine: &[f32],
+    exp_c: &[f32],
+    exp_l: &[f32],
+    sens: &[f32],
+    rp: &[f32],
+    mask_out: &mut [f32],
+) {
+    archmage::attuned!(
+        compute_tp_and_mask_inner(fine, exp_c, exp_l, sens, rp, mask_out),
+        [_v4x(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
+    );
+}
+
+#[archmage::attune(_*_t, +v4x(cfg(avx512)), define(f32x8))]
+#[allow(clippy::too_many_arguments)]
+fn compute_tp_and_mask_save_inner(
+    token: Token,
+    fine: &[f32],
+    exp_c: &[f32],
+    exp_l: &[f32],
+    sens: &[f32],
+    rp: &[f32],
+    mask_out: &mut [f32],
+    tp_save: &mut [f32],
+    save_offset: usize,
+) {
+    let n = mask_out.len();
+    let full = n & !7;
+    let min_l = f32x8::splat_t(token, 0.01);
+    let lo = f32x8::splat_t(token, -1000.0);
+    let hi = f32x8::splat_t(token, 1000.0);
+    let save_end = save_offset + tp_save.len();
+    let mut i = 0;
+    while i < full {
+        let lb = f32x8::from_slice_t(token, &exp_l[i..i + 8]).max(min_l);
+        let diff = f32x8::from_slice_t(token, &fine[i..i + 8])
+            - f32x8::from_slice_t(token, &exp_c[i..i + 8]);
+        let tp = (diff / lb).clamp(lo, hi) * f32x8::from_slice_t(token, &sens[i..i + 8]);
+        let m = tp
+            .abs()
+            .min(f32x8::from_slice_t(token, &rp[i..i + 8]).abs());
+        mask_out[i..i + 8].copy_from_slice(&m.to_array());
+        if i >= save_offset && i + 8 <= save_end {
+            tp_save[i - save_offset..i - save_offset + 8].copy_from_slice(&tp.to_array());
+        } else if i + 8 > save_offset && i < save_end {
+            let arr = tp.to_array();
+            let a = i.max(save_offset);
+            let b = (i + 8).min(save_end);
+            tp_save[a - save_offset..b - save_offset].copy_from_slice(&arr[a - i..b - i]);
+        }
+        i += 8;
+    }
+    while i < n {
+        let lb = exp_l[i].max(0.01);
+        let tp = ((fine[i] - exp_c[i]) / lb).clamp(-1000.0, 1000.0) * sens[i];
+        mask_out[i] = tp.abs().min(rp[i].abs());
+        if i >= save_offset && i < save_end {
+            tp_save[i - save_offset] = tp;
+        }
+        i += 1;
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn compute_tp_and_mask_save(
+    fine: &[f32],
+    exp_c: &[f32],
+    exp_l: &[f32],
+    sens: &[f32],
+    rp: &[f32],
+    mask_out: &mut [f32],
+    tp_save: &mut [f32],
+    save_offset: usize,
+) {
+    archmage::attuned!(
+        compute_tp_and_mask_save_inner(
+            fine,
+            exp_c,
+            exp_l,
+            sens,
+            rp,
+            mask_out,
+            tp_save,
+            save_offset
+        ),
+        [_v4x(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
+    );
+}
+
+#[archmage::attune(_*_t, +v4x(cfg(avx512)), define(f32x8))]
+fn compute_tp_row_inner(
+    token: Token,
+    fine: &[f32],
+    exp_c: &[f32],
+    exp_l: &[f32],
+    sens: &[f32],
+    tp_out: &mut [f32],
+) {
+    let n = tp_out.len();
+    let full = n & !7;
+    let min_l = f32x8::splat_t(token, 0.01);
+    let lo = f32x8::splat_t(token, -1000.0);
+    let hi = f32x8::splat_t(token, 1000.0);
+    let mut i = 0;
+    while i < full {
+        let lb = f32x8::from_slice_t(token, &exp_l[i..i + 8]).max(min_l);
+        let diff = f32x8::from_slice_t(token, &fine[i..i + 8])
+            - f32x8::from_slice_t(token, &exp_c[i..i + 8]);
+        let tp = (diff / lb).clamp(lo, hi) * f32x8::from_slice_t(token, &sens[i..i + 8]);
+        tp_out[i..i + 8].copy_from_slice(&tp.to_array());
+        i += 8;
+    }
+    while i < n {
+        let lb = exp_l[i].max(0.01);
+        tp_out[i] = ((fine[i] - exp_c[i]) / lb).clamp(-1000.0, 1000.0) * sens[i];
+        i += 1;
+    }
+}
+
+#[inline]
+fn compute_tp_row(fine: &[f32], exp_c: &[f32], exp_l: &[f32], sens: &[f32], tp_out: &mut [f32]) {
+    archmage::attuned!(
+        compute_tp_row_inner(fine, exp_c, exp_l, sens, tp_out),
+        [_v4x(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
+    );
+}
+
+#[archmage::attune(_*_t, +v4x(cfg(avx512)), define(f32x8))]
+#[allow(clippy::too_many_arguments)]
+fn accumulate_l2_tiles_row_inner(
+    token: Token,
+    d0: &[f32],
+    d1: &[f32],
+    d2: &[f32],
+    dirty_x0: usize,
+    dirty_x1: usize,
+    tile_x0: usize,
+    tile_x1: usize,
+    tiles: &mut [[f64; 3]],
+) {
+    let two_eps = f32x8::splat_t(token, 2.0 * SAFE_EPS);
+    let mut lx = 0usize;
+    for tx in tile_x0..tile_x1 {
+        let tile_end = ((tx + 1) * TILE).min(dirty_x1) - dirty_x0;
+        let tile = &mut tiles[tx];
+        if tile_end - lx == 8 {
+            let v0 = f32x8::from_slice_t(token, &d0[lx..lx + 8]).abs();
+            let v1 = f32x8::from_slice_t(token, &d1[lx..lx + 8]).abs();
+            let v2 = f32x8::from_slice_t(token, &d2[lx..lx + 8]).abs();
+            tile[0] += f64::from((v0 * (v0 + two_eps)).reduce_add());
+            tile[1] += f64::from((v1 * (v1 + two_eps)).reduce_add());
+            tile[2] += f64::from((v2 * (v2 + two_eps)).reduce_add());
+        } else {
+            let mut s0 = 0.0f64;
+            let mut s1 = 0.0f64;
+            let mut s2 = 0.0f64;
+            for x in lx..tile_end {
+                s0 += l2_term_f64(d0[x]);
+                s1 += l2_term_f64(d1[x]);
+                s2 += l2_term_f64(d2[x]);
+            }
+            tile[0] += s0;
+            tile[1] += s1;
+            tile[2] += s2;
+        }
+        lx = tile_end;
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn accumulate_l2_tiles_row(
+    d0: &[f32],
+    d1: &[f32],
+    d2: &[f32],
+    dirty_x0: usize,
+    dirty_x1: usize,
+    tile_x0: usize,
+    tile_x1: usize,
+    tiles: &mut [[f64; 3]],
+) {
+    archmage::attuned!(
+        accumulate_l2_tiles_row_inner(d0, d1, d2, dirty_x0, dirty_x1, tile_x0, tile_x1, tiles),
+        [_v4x(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
+    );
+}
+
 /// Expand one fine row `fy` (`cols = x0..x1`) from coarse level (`cw × ch`) into `out[..cols.len()]`.
 fn expand_row_segment(
     coarse: &[f32],
@@ -605,39 +938,61 @@ fn expand_row_segment(
     // Vertical sparse 5-tap expand for row `fy` across coarse columns `cx0..cx1`.
     if fy & 1 == 0 {
         let cy = fy / 2;
-        let y_prev = cy.saturating_sub(1) * cw;
-        let y_cur = cy.min(ch - 1) * cw;
-        let y_next = (cy + 1).min(ch - 1) * cw;
-        for j in 0..clen {
-            let cx = cx0 + j;
-            v_tmp[j] =
-                0.1 * coarse[y_prev + cx] + 0.8 * coarse[y_cur + cx] + 0.1 * coarse[y_next + cx];
-        }
+        let y_prev = cy.saturating_sub(1) * cw + cx0;
+        let y_cur = cy.min(ch - 1) * cw + cx0;
+        let y_next = (cy + 1).min(ch - 1) * cw + cx0;
+        expand_v_even(
+            &coarse[y_prev..y_prev + clen],
+            &coarse[y_cur..y_cur + clen],
+            &coarse[y_next..y_next + clen],
+            &mut v_tmp[..clen],
+        );
     } else {
         let cy = fy / 2;
-        let y_cur = cy.min(ch - 1) * cw;
-        let y_next = (cy + 1).min(ch - 1) * cw;
-        for j in 0..clen {
-            let cx = cx0 + j;
-            v_tmp[j] = 0.5 * (coarse[y_cur + cx] + coarse[y_next + cx]);
-        }
+        let y_cur = cy.min(ch - 1) * cw + cx0;
+        let y_next = (cy + 1).min(ch - 1) * cw + cx0;
+        expand_v_odd(
+            &coarse[y_cur..y_cur + clen],
+            &coarse[y_next..y_next + clen],
+            &mut v_tmp[..clen],
+        );
     }
 
-    // Horizontal sparse 5-tap expand for fine columns `cols`.
+    // Horizontal sparse 5-tap expand for fine columns `cols`: fast SIMD interior pairs + edge scalar.
     let v = &v_tmp[..clen];
-    for (i, fx) in cols.enumerate() {
+    let x0 = cols.start;
+    let x1 = cols.end;
+    let int_cx_start = x0.div_ceil(2).max(cx0 + 1);
+    let int_cx_end = (x1 / 2).min(cx1.saturating_sub(1));
+    let int_fx_start = (int_cx_start * 2).min(x1);
+    let int_fx_end = (int_cx_end * 2).max(int_fx_start).min(x1);
+
+    let eval_edge = |fx: usize| -> f32 {
+        let cx = fx / 2;
+        let c = cx.min(cw - 1) - cx0;
+        let n = (cx + 1).min(cw - 1) - cx0;
         if fx & 1 == 0 {
-            let cx = fx / 2;
             let p = cx.saturating_sub(1) - cx0;
-            let c = cx.min(cw - 1) - cx0;
-            let n = (cx + 1).min(cw - 1) - cx0;
-            out[i] = 0.1 * v[p] + 0.8 * v[c] + 0.1 * v[n];
+            0.1 * (v[p] + v[n]) + 0.8 * v[c]
         } else {
-            let cx = fx / 2;
-            let c = cx.min(cw - 1) - cx0;
-            let n = (cx + 1).min(cw - 1) - cx0;
-            out[i] = 0.5 * (v[c] + v[n]);
+            0.5 * (v[c] + v[n])
         }
+    };
+
+    for fx in x0..int_fx_start {
+        out[fx - x0] = eval_edge(fx);
+    }
+    if int_fx_end > int_fx_start {
+        let pairs = (int_fx_end - int_fx_start) / 2;
+        expand_h_pairs(
+            v,
+            int_cx_start - cx0,
+            pairs,
+            &mut out[int_fx_start - x0..int_fx_end - x0],
+        );
+    }
+    for fx in int_fx_end..x1 {
+        out[fx - x0] = eval_edge(fx);
     }
 }
 
@@ -1388,6 +1743,7 @@ struct IncScratch {
     exp_l: Vec<f32>,
     exp_c: Vec<f32>,
     t_p_row: [Vec<f32>; 3],
+    strip_tp: [Vec<f32>; 3],
     m_mm: [Vec<f32>; 3],
     d_out: [Vec<f32>; 3],
     h_out: Vec<f32>,
@@ -1893,9 +2249,16 @@ impl IncrementalState {
                 (cols.start - PU_RADIUS)..(cols.end + PU_RADIUS)
             };
             let src_len = src_cols.len();
+            let strip_cap = POOL_ROWS * pw;
+            for c in 0..3 {
+                if self.scratch.strip_tp[c].len() < strip_cap {
+                    self.scratch.strip_tp[c].resize(strip_cap, 0.0);
+                }
+            }
             let mut strip_y0 = dirty_pool.y0;
             while strip_y0 < dirty_pool.y1 {
                 let strip_y1 = (strip_y0 + POOL_ROWS).min(dirty_pool.y1);
+                let mut saved_mask: [u32; 3] = [0; 3];
                 if blur_active {
                     let mut y_min = strip_y0.saturating_sub(PU_RADIUS);
                     let mut y_max = (strip_y1 + PU_RADIUS).min(bh);
@@ -1915,6 +2278,8 @@ impl IncrementalState {
                             continue;
                         }
                         let off = y * bw;
+                        let in_strip = y >= strip_y0 && y < strip_y1;
+                        let strip_row = if in_strip { y - strip_y0 } else { 0 };
                         expand_row_segment(
                             &coarse_level.gauss[0],
                             cw,
@@ -1954,16 +2319,38 @@ impl IncrementalState {
                                         .clamp(-1000.0, 1000.0)
                                         * rb.sens[c][off + sx];
                                     p[j] = tp.abs().min(rb.r_p[c][off + sx].abs());
+                                    if in_strip && j >= PU_RADIUS && j < PU_RADIUS + pw {
+                                        self.scratch.strip_tp[c]
+                                            [strip_row * pw + (j - PU_RADIUS)] = tp;
+                                    }
+                                }
+                                if in_strip {
+                                    saved_mask[c] |= 1u32 << strip_row;
                                 }
                             } else {
                                 let sx0 = src_cols.start;
-                                for j in 0..pad_need {
-                                    let sx = sx0 + j;
-                                    let l_bkg = self.scratch.exp_l[j].max(0.01);
-                                    let tp = ((level.gauss[c][off + sx] - exp_slice[j]) / l_bkg)
-                                        .clamp(-1000.0, 1000.0)
-                                        * rb.sens[c][off + sx];
-                                    p[j] = tp.abs().min(rb.r_p[c][off + sx].abs());
+                                if in_strip {
+                                    compute_tp_and_mask_save(
+                                        &level.gauss[c][off + sx0..off + sx0 + pad_need],
+                                        &exp_slice[..pad_need],
+                                        &self.scratch.exp_l[..pad_need],
+                                        &rb.sens[c][off + sx0..off + sx0 + pad_need],
+                                        &rb.r_p[c][off + sx0..off + sx0 + pad_need],
+                                        p,
+                                        &mut self.scratch.strip_tp[c]
+                                            [strip_row * pw..(strip_row + 1) * pw],
+                                        PU_RADIUS,
+                                    );
+                                    saved_mask[c] |= 1u32 << strip_row;
+                                } else {
+                                    compute_tp_and_mask(
+                                        &level.gauss[c][off + sx0..off + sx0 + pad_need],
+                                        &exp_slice[..pad_need],
+                                        &self.scratch.exp_l[..pad_need],
+                                        &rb.sens[c][off + sx0..off + sx0 + pad_need],
+                                        &rb.r_p[c][off + sx0..off + sx0 + pad_need],
+                                        p,
+                                    );
                                 }
                             }
                             blur13_h_padded(p, &mut self.scratch.h_out[..pw]);
@@ -1974,37 +2361,45 @@ impl IncrementalState {
 
                 for y in strip_y0..strip_y1 {
                     let off = y * bw + dirty_pool.x0;
-                    expand_row_segment(
-                        &coarse_level.gauss[0],
-                        cw,
-                        ch,
-                        y,
-                        cols.clone(),
-                        &mut self.scratch.v_tmp,
-                        &mut self.scratch.exp_l[..pw],
-                    );
+                    let strip_row = y - strip_y0;
+                    let bit = 1u32 << strip_row;
+                    let need_any_tp = (saved_mask[0] & bit) == 0
+                        || (saved_mask[1] & bit) == 0
+                        || (saved_mask[2] & bit) == 0;
+                    if need_any_tp {
+                        expand_row_segment(
+                            &coarse_level.gauss[0],
+                            cw,
+                            ch,
+                            y,
+                            cols.clone(),
+                            &mut self.scratch.v_tmp,
+                            &mut self.scratch.exp_l[..pw],
+                        );
+                    }
                     for c in 0..3 {
-                        let exp_slice = if c == 0 {
-                            &self.scratch.exp_l[..pw]
-                        } else {
-                            expand_row_segment(
-                                &coarse_level.gauss[c],
-                                cw,
-                                ch,
-                                y,
-                                cols.clone(),
-                                &mut self.scratch.v_tmp,
-                                &mut self.scratch.exp_c[..pw],
+                        if (saved_mask[c] & bit) == 0 {
+                            let exp_slice = if c == 0 {
+                                &self.scratch.exp_l[..pw]
+                            } else {
+                                expand_row_segment(
+                                    &coarse_level.gauss[c],
+                                    cw,
+                                    ch,
+                                    y,
+                                    cols.clone(),
+                                    &mut self.scratch.v_tmp,
+                                    &mut self.scratch.exp_c[..pw],
+                                );
+                                &self.scratch.exp_c[..pw]
+                            };
+                            compute_tp_row(
+                                &level.gauss[c][off..off + pw],
+                                exp_slice,
+                                &self.scratch.exp_l[..pw],
+                                &rb.sens[c][off..off + pw],
+                                &mut self.scratch.t_p_row[c][..pw],
                             );
-                            &self.scratch.exp_c[..pw]
-                        };
-                        let fine = &level.gauss[c][off..off + pw];
-                        let sens = &rb.sens[c][off..off + pw];
-                        let tp = &mut self.scratch.t_p_row[c][..pw];
-                        for x in 0..pw {
-                            let l_bkg = self.scratch.exp_l[x].max(0.01);
-                            tp[x] =
-                                ((fine[x] - exp_slice[x]) / l_bkg).clamp(-1000.0, 1000.0) * sens[x];
                         }
                         if blur_active {
                             let rows: [&[f32]; PU_TAPS] = core::array::from_fn(|t| {
@@ -2014,22 +2409,38 @@ impl IncrementalState {
                             });
                             blur13_v_scaled(rows, mask_c_lin, &mut self.scratch.m_mm[c][..pw]);
                         } else {
+                            let tp_slice = if (saved_mask[c] & bit) != 0 {
+                                &self.scratch.strip_tp[c][strip_row * pw..(strip_row + 1) * pw]
+                            } else {
+                                &self.scratch.t_p_row[c][..pw]
+                            };
                             let rp = &rb.r_p[c][off..off + pw];
                             let mm = &mut self.scratch.m_mm[c][..pw];
                             for x in 0..pw {
-                                mm[x] = tp[x].abs().min(rp[x].abs()) * mask_c_lin;
+                                mm[x] = tp_slice[x].abs().min(rp[x].abs()) * mask_c_lin;
                             }
                         }
                     }
 
+                    let tp0 = if (saved_mask[0] & bit) != 0 {
+                        &self.scratch.strip_tp[0][strip_row * pw..(strip_row + 1) * pw]
+                    } else {
+                        &self.scratch.t_p_row[0][..pw]
+                    };
+                    let tp1 = if (saved_mask[1] & bit) != 0 {
+                        &self.scratch.strip_tp[1][strip_row * pw..(strip_row + 1) * pw]
+                    } else {
+                        &self.scratch.t_p_row[1][..pw]
+                    };
+                    let tp2 = if (saved_mask[2] & bit) != 0 {
+                        &self.scratch.strip_tp[2][strip_row * pw..(strip_row + 1) * pw]
+                    } else {
+                        &self.scratch.t_p_row[2][..pw]
+                    };
                     let [da, drg, dvy] = &mut self.scratch.d_out;
                     zenmetrics_math::mask_fold_pool_into(
                         [&mut da[..pw], &mut drg[..pw], &mut dvy[..pw]],
-                        [
-                            &self.scratch.t_p_row[0][..pw],
-                            &self.scratch.t_p_row[1][..pw],
-                            &self.scratch.t_p_row[2][..pw],
-                        ],
+                        [tp0, tp1, tp2],
                         [
                             &rb.r_p[0][off..off + pw],
                             &rb.r_p[1][off..off + pw],
@@ -2049,26 +2460,19 @@ impl IncrementalState {
                         d_max_lin,
                     );
 
-                    // Accumulate into 8×8 tiles along this row.
+                    // Accumulate into 8×8 tiles along this row (SIMD f32x8 per 8-pixel tile).
                     let ty = y / TILE;
                     let tile_row_base = ty * level.tiles_x;
-                    let mut lx = 0usize;
-                    for tx in tile_rect.x0..tile_rect.x1 {
-                        let tile_end = ((tx + 1) * TILE).min(dirty_pool.x1) - dirty_pool.x0;
-                        let tile = &mut level.tiles[tile_row_base + tx];
-                        let mut s0 = 0.0f64;
-                        let mut s1 = 0.0f64;
-                        let mut s2 = 0.0f64;
-                        for x in lx..tile_end {
-                            s0 += l2_term_f64(self.scratch.d_out[0][x]);
-                            s1 += l2_term_f64(self.scratch.d_out[1][x]);
-                            s2 += l2_term_f64(self.scratch.d_out[2][x]);
-                        }
-                        tile[0] += s0;
-                        tile[1] += s1;
-                        tile[2] += s2;
-                        lx = tile_end;
-                    }
+                    accumulate_l2_tiles_row(
+                        &self.scratch.d_out[0][..pw],
+                        &self.scratch.d_out[1][..pw],
+                        &self.scratch.d_out[2][..pw],
+                        dirty_pool.x0,
+                        dirty_pool.x1,
+                        tile_rect.x0,
+                        tile_rect.x1,
+                        &mut level.tiles[tile_row_base..tile_row_base + level.tiles_x],
+                    );
                 }
 
                 strip_y0 = strip_y1;
