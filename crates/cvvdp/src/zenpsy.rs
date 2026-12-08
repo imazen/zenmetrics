@@ -23,9 +23,10 @@ pub const SCORE_KEY: &str = "cvvdp";
 /// Raw pooled ColorVideoVDP distortion key (`0.0` = identical, lower is better).
 pub const DISTORTION_KEY: &str = "cvvdp.distortion";
 
-static SCORE_SPEC: ScoreSpec = ScoreSpec::new(SCORE_KEY, Direction::Higher).with_perfect(10.0);
-static DISTORTION_SPEC: ScoreSpec =
-    ScoreSpec::new(DISTORTION_KEY, Direction::Lower).with_perfect(0.0);
+static SCORE_SPECS: [ScoreSpec; 2] = [
+    ScoreSpec::new_with_unit(SCORE_KEY, Direction::Higher, "JOD").with_perfect(10.0),
+    ScoreSpec::new(DISTORTION_KEY, Direction::Lower).with_perfect(0.0),
+];
 
 fn classify(e: &Error) -> ErrorKind {
     match e {
@@ -105,8 +106,8 @@ struct ScalarEval {
 impl Evaluation for ScalarEval {
     fn scores(&self) -> impl Iterator<Item = Score<'_>> {
         [
-            Score::new(&SCORE_SPEC, self.score.jod),
-            Score::new(&DISTORTION_SPEC, self.score.distortion),
+            Score::new(&SCORE_SPECS[0], self.score.jod),
+            Score::new(&SCORE_SPECS[1], self.score.distortion),
         ]
         .into_iter()
     }
@@ -244,11 +245,7 @@ fn with_planes<T>(
 }
 
 fn build_assessment(score: CvvdpScore) -> MetricResult<Assessment> {
-    Assessment::new(
-        &[SCORE_SPEC.clone(), DISTORTION_SPEC.clone()],
-        vec![score.jod, score.distortion],
-        Vec::new(),
-    )
+    Assessment::new(&SCORE_SPECS, vec![score.jod, score.distortion], Vec::new())
 }
 
 fn reject_maps(opts: EvalOpts<'_>) -> MetricResult<()> {
@@ -319,6 +316,14 @@ impl Metric for Cvvdp {
         MetricId::new(FAMILY, zenpsy_api::implementation!(1))
             .with_reference(alloc::format!("pycvvdp {PYCVVDP_REFERENCE_VERSION}"))
             .with_config("display", self.preset.name())
+    }
+
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SCORE_SPECS
+    }
+
+    fn min_size(&self) -> Option<(u32, u32)> {
+        Some((8, 8))
     }
 
     fn evaluate(
