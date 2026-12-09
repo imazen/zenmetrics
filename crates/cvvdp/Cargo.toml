@@ -30,7 +30,7 @@ alloc = []
 zenpsy = ["dep:zenpsy-api"]
 # Rayon-backed per-band parallelism. Implies std (rayon requires std).
 parallel = ["std", "dep:rayon"]
-# `zenpixels` integration smoke (scoring direct from `PixelLayout`).
+# `zenpixels` integration smoke (scoring direct from `PixelView`).
 pixels = ["dep:zenpixels-convert"]
 # TEST-ONLY: re-export the `pub(crate)` SIMD kernel entry points
 # (simd_pyramid + zenmetrics-math) through a `#[doc(hidden)]` module so the
@@ -60,9 +60,9 @@ magetypes = { workspace = true }
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 rayon = { version = "1.10", optional = true }
 zenpsy-api = { version = "0.1.0", default-features = false, features = ["implementer-helpers"], optional = true }
-zenpixels = { version = ">=0.2.11, <0.4.0", default-features = false }
+zenpixels = { version = "0.6.0", default-features = false }
 zenmetrics-abstractions = { path = "../zenmetrics-abstractions", default-features = false }
-zenpixels-convert = { version = ">=0.2.11, <0.4.0", default-features = false, features = ["std"], optional = true }
+zenpixels-convert = { version = "0.6.1", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 zenbench = "0.1.7"
