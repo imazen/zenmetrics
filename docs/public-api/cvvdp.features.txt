@@ -37,7 +37,7 @@ pub struct zenpsy::PreparedCvvdpSpatial
 pub const zenpsy::DISTORTION_KEY: &str
 pub const zenpsy::MAP_KEY: &str
 pub const zenpsy::SCORE_KEY: &str
-pub fn Cvvdp::score_pixels(&mut self, zenpixels::buffer::PixelSlice<'_>, zenpixels::buffer::PixelSlice<'_>) -> Result<f32>
+pub fn Cvvdp::score_pixels(&mut self, zenpixels::pixel::view::PixelView<'_>, zenpixels::pixel::view::PixelView<'_>) -> Result<f32>
 
 ## trait impls (6 types)
 

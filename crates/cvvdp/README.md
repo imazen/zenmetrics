@@ -134,17 +134,21 @@ patch sessions that reuse the prepared reference. Import the matching
 metric and frame types from `cvvdp::zenpsy::zenpsy_api`.
 
 Use `cvvdp::zenpsy::CvvdpSpatial` to request the canonical CPU `diffmap`. It
-caches the reference pyramid and reports JOD from the same pipeline as the map.
-Score-only requests through this adapter use the same cached pipeline.
+caches the reference pyramid, borrows contiguous or independently-strided F32
+planar inputs zero-copy, lends the cached diffmap through `with_evaluation`
+without per-call map allocations, and reports JOD from the same pipeline as
+the map. Score-only requests through this adapter use the same cached pipeline.
 
 ## Features
 
 | flag         | default | effect |
 |--------------|---------|--------|
 | `std`        | on      | enable `std`-dependent paths |
-| `alloc`      | on      | use the `alloc` crate (always required) |
 | `parallel`   | on      | per-band rayon parallelism (requires `std`) |
-| `pixels`     | off     | `zenpixels::PixelSlice` integration |
+| `alloc`      | implied | explicit allocator marker (`no_std + alloc` minimum target) |
+| `avx512`     | off     | opt-in native AVX-512 pyramid and math dispatch |
+| `pixels`     | off     | zero-copy `zenpixels::PixelView` scoring (`RGB8_SRGB` direct; other formats via row-wise `zenpixels-convert`) |
+| `zenpsy`     | off     | `zenpsy-api` metric, prepared reference, spatial diffmap lending, and incremental patch sessions |
 
 `no_std + alloc` builds work; `parallel` implies `std`.
 
