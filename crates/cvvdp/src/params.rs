@@ -684,7 +684,7 @@ impl DisplayModel {
     /// ```
     #[must_use]
     pub fn compute_y_refl(e_ambient_lux: f32, k_refl: f32) -> f32 {
-        e_ambient_lux / std::f32::consts::PI * k_refl
+        e_ambient_lux / core::f32::consts::PI * k_refl
     }
 
     /// Constructor matching upstream's

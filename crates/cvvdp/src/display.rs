@@ -57,6 +57,9 @@ macro_rules! display_presets {
             $($(#[$doc])* $variant,)*
         }
 
+        #[cfg(not(feature = "std"))]
+        pub(crate) const DISPLAY_PRESET_NAMES: &[&str] = &[$($name,)*];
+
         impl DisplayPreset {
             /// Every preset, in registry-name order.
             pub const ALL: &'static [DisplayPreset] = &[$(DisplayPreset::$variant,)*];
@@ -310,7 +313,7 @@ impl fmt::Display for DisplayError {
     }
 }
 
-impl std::error::Error for DisplayError {}
+impl core::error::Error for DisplayError {}
 
 #[cfg(test)]
 mod tests {

@@ -1275,7 +1275,6 @@ impl IncrementalRef {
     }
 
     /// Convenience constructor loading a named [`crate::display::DisplayPreset`].
-    #[cfg(feature = "std")]
     pub fn from_preset(
         preset: crate::display::DisplayPreset,
         reference: LinearPlanes<'_>,
