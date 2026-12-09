@@ -44,8 +44,15 @@ while IFS=$'\t' read -r name url dest rev flags; do
   fi
   if ! git -C "$target" cat-file -e "$rev^{commit}" 2>/dev/null; then
     git -C "$target" fetch --quiet origin
-    git -C "$target" cat-file -e "$rev^{commit}" 2>/dev/null \
-      || { echo "clone-siblings: $name: revision $rev is not reachable from any branch of $url" >&2; exit 1; }
+    if ! git -C "$target" cat-file -e "$rev^{commit}" 2>/dev/null; then
+      # A branch rewrite can drop the pin from the advertised history while
+      # the server still serves the exact commit by object ID.
+      if ! git -C "$target" fetch --quiet --no-tags origin "$rev" \
+        || ! git -C "$target" cat-file -e "$rev^{commit}" 2>/dev/null; then
+        echo "clone-siblings: $name: cannot fetch pinned revision $rev from $url" >&2
+        exit 1
+      fi
+    fi
   fi
   case ",$flags," in
     *,sparse-no-benchmarks,*)
