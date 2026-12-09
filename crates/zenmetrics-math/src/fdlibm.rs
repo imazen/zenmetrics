@@ -414,13 +414,27 @@ powf_libm_lanes!(
     ///
     /// Positive finite `x` with `|y| <= 2^27` and an in-range result runs in
     /// vector; any other lane is recomputed by scalar `libm::powf`.
-    powf_libm_8x, powf_libm_8x_gated, vpow_libm_kernel_8, vpowf_libm_pairs_kernel_8, f32x8, i32x8, F32x8Convert, 8
+    powf_libm_8x,
+    powf_libm_8x_gated,
+    vpow_libm_kernel_8,
+    vpowf_libm_pairs_kernel_8,
+    f32x8,
+    i32x8,
+    F32x8Convert,
+    8
 );
 
 #[cfg(feature = "avx512")]
 powf_libm_lanes!(
     /// Sixteen-lane [`powf_libm_8x`]: bit-identical per lane to `libm::powf`.
-    powf_libm_16x, powf_libm_16x_gated, vpow_libm_kernel_16, vpowf_libm_pairs_kernel_16, f32x16, i32x16, F32x16Convert, 16
+    powf_libm_16x,
+    powf_libm_16x_gated,
+    vpow_libm_kernel_16,
+    vpowf_libm_pairs_kernel_16,
+    f32x16,
+    i32x16,
+    F32x16Convert,
+    16
 );
 
 const INV_LN2: f32 = 1.4426950216e+00; /* 0x3fb8aa3b */
@@ -550,11 +564,21 @@ expf_libm_lanes!(
     ///
     /// Every e_expf branch is a blend select; `force_eval` raises only FP
     /// flags (no value bits), so no lane ever takes a scalar fallback.
-    expf_libm_8x, vexpf_libm_kernel_8, f32x8, i32x8, F32x8Convert, 8
+    expf_libm_8x,
+    vexpf_libm_kernel_8,
+    f32x8,
+    i32x8,
+    F32x8Convert,
+    8
 );
 
 #[cfg(feature = "avx512")]
 expf_libm_lanes!(
     /// Sixteen-lane [`expf_libm_8x`]: bit-identical per lane to `libm::expf`.
-    expf_libm_16x, vexpf_libm_kernel_16, f32x16, i32x16, F32x16Convert, 16
+    expf_libm_16x,
+    vexpf_libm_kernel_16,
+    f32x16,
+    i32x16,
+    F32x16Convert,
+    16
 );
