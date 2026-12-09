@@ -9,10 +9,14 @@
 
 use alloc::vec::Vec;
 
+#[cfg(feature = "zenpsy")]
+use crate::color::strided_planes_to_dkl_planar;
+#[cfg(feature = "pixels")]
+use crate::color::{converted_view_to_dkl_planar, srgb_view_to_dkl_planar};
 use crate::color::{
     f32_to_dkl_planar, linear_planes_to_dkl_planar, srgb_to_dkl_planar, u16_to_dkl_planar,
 };
-use crate::diffmap::{DiffmapAccum, accumulate_band_diffmap, finalize_diffmap};
+use crate::diffmap::{accumulate_band_diffmap, finalize_diffmap_into};
 use crate::pool::{
     BASEBAND_W, BETA_BAND, BETA_CH, BETA_SPATIAL, IMAGE_INT, PER_CH_W,
     do_pooling_and_jod_still_3ch, lp_norm_mean3,
@@ -157,6 +161,7 @@ pub struct Cvvdp {
     height: usize,
     params: CvvdpParams,
     ppd: f32,
+    freqs: Vec<f32>,
     scratch: Scratch,
     /// `true` after a successful `warm_reference` call until the next
     /// cold `score*` call clears the cache. The cached DKL planes
@@ -231,12 +236,14 @@ impl Cvvdp {
         let ppd = geometry.pixels_per_degree();
         // Pre-compute n_levels so Scratch can pre-allocate every
         // per-level weber pyramid Vec<f32>. Phase 9.YA Part 2.
-        let n_levels = band_frequencies(ppd, w, h).len();
+        let freqs = band_frequencies(ppd, w, h);
+        let n_levels = freqs.len();
         Ok(Self {
             width: w,
             height: h,
             params,
             ppd,
+            freqs,
             scratch: Scratch::new(w, h, n_levels),
             warm_active: false,
             strip_h_body: core::cell::Cell::new(None),
@@ -337,12 +344,14 @@ impl Cvvdp {
         let h = height as usize;
         let geometry = DisplayGeometry::STANDARD_4K;
         let ppd = geometry.pixels_per_degree();
-        let n_levels = band_frequencies(ppd, w, h).len();
+        let freqs = band_frequencies(ppd, w, h);
+        let n_levels = freqs.len();
         Ok(Self {
             width: w,
             height: h,
             params,
             ppd,
+            freqs,
             scratch: Scratch::new_strip(w, h, n_levels, h_body),
             warm_active: false,
             strip_h_body: core::cell::Cell::new(None),
@@ -386,8 +395,7 @@ impl Cvvdp {
         let (ra, rrg, rvy, da, drg, dvy) = scratch_dkl_planes(&mut self.scratch);
         srgb_to_dkl_planar(ref_srgb, self.width, self.height, display, ra, rrg, rvy);
         srgb_to_dkl_planar(dist_srgb, self.width, self.height, display, da, drg, dvy);
-        let (jod, _) = self.score_internal(false)?;
-        Ok(jod)
+        self.score_internal(false)
     }
 
     /// One-shot score with per-pixel diffmap. `diffmap_out` is
@@ -413,9 +421,9 @@ impl Cvvdp {
         let (ra, rrg, rvy, da, drg, dvy) = scratch_dkl_planes(&mut self.scratch);
         srgb_to_dkl_planar(ref_srgb, self.width, self.height, display, ra, rrg, rvy);
         srgb_to_dkl_planar(dist_srgb, self.width, self.height, display, da, drg, dvy);
-        let (jod, diff) = self.score_internal(true)?;
-        let dmap = diff.expect("with_diffmap=true returns Some");
-        *diffmap_out = dmap;
+        let jod = self.score_internal(true)?;
+        diffmap_out.clear();
+        diffmap_out.extend_from_slice(&self.scratch.diffmap_out);
         Ok(jod)
     }
 
@@ -454,8 +462,7 @@ impl Cvvdp {
         let (ra, rrg, rvy, da, drg, dvy) = scratch_dkl_planes(&mut self.scratch);
         u16_to_dkl_planar(ref_u16, self.width, self.height, display, ra, rrg, rvy);
         u16_to_dkl_planar(dist_u16, self.width, self.height, display, da, drg, dvy);
-        let (jod, _) = self.score_internal(false)?;
-        Ok(jod)
+        self.score_internal(false)
     }
 
     /// One-shot score: display-encoded f32 REF + DIST (interleaved
@@ -477,8 +484,7 @@ impl Cvvdp {
         let (ra, rrg, rvy, da, drg, dvy) = scratch_dkl_planes(&mut self.scratch);
         f32_to_dkl_planar(ref_f32, self.width, self.height, display, ra, rrg, rvy);
         f32_to_dkl_planar(dist_f32, self.width, self.height, display, da, drg, dvy);
-        let (jod, _) = self.score_internal(false)?;
-        Ok(jod)
+        self.score_internal(false)
     }
 
     /// Cache the reference's DKL planes + Weber pyramid so subsequent
@@ -667,35 +673,46 @@ impl Cvvdp {
     }
 
     #[cfg(feature = "zenpsy")]
-    pub(crate) fn warm_linear_reference(&mut self, planes: crate::incremental::LinearPlanes<'_>) {
+    pub(crate) fn warm_linear_reference_strided(
+        &mut self,
+        planes: crate::incremental::StridedPlanes<'_>,
+    ) {
         let (w, h) = (self.width, self.height);
-        let n_levels = band_frequencies(self.ppd, w, h).len();
+        let n_levels = self.freqs.len();
         let (a, rg, vy, _, _, _) = scratch_dkl_planes(&mut self.scratch);
-        let [r, g, b] = planes.planes;
-        linear_planes_to_dkl_planar(r, g, b, w, h, planes.stride, self.params.display, a, rg, vy);
+        strided_planes_to_dkl_planar(planes, self.params.display, a, rg, vy);
         self.cache_full_warm_reference(w, h, n_levels);
     }
 
     #[cfg(feature = "zenpsy")]
-    pub(crate) fn score_warm_linear_reference(
+    pub(crate) fn score_warm_linear_reference_strided(
         &mut self,
-        planes: crate::incremental::LinearPlanes<'_>,
+        planes: crate::incremental::StridedPlanes<'_>,
         want_map: bool,
-    ) -> Result<(f32, Option<Vec<f32>>)> {
+    ) -> Result<f32> {
         if !self.warm_active {
             return Err(Error::NoWarmReference);
         }
         let (w, h) = (self.width, self.height);
-        if (planes.width, planes.height) != (w, h) {
+        if (planes.width(), planes.height()) != (w, h) {
             return Err(Error::DimensionMismatch {
                 expected: w * h,
-                got: planes.width * planes.height,
+                got: planes.width() * planes.height(),
             });
         }
         let (_, _, _, a, rg, vy) = scratch_dkl_planes(&mut self.scratch);
-        let [r, g, b] = planes.planes;
-        linear_planes_to_dkl_planar(r, g, b, w, h, planes.stride, self.params.display, a, rg, vy);
+        strided_planes_to_dkl_planar(planes, self.params.display, a, rg, vy);
         self.score_internal_with_warm(want_map)
+    }
+
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn last_diffmap(&self) -> &[f32] {
+        &self.scratch.diffmap_out
+    }
+
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn release_candidate_scratch(&mut self) {
+        self.scratch.release_candidate_scratch();
     }
 
     /// Score against the warm reference.
@@ -707,8 +724,7 @@ impl Cvvdp {
         let display = self.params.display;
         let (_, _, _, da, drg, dvy) = scratch_dkl_planes(&mut self.scratch);
         srgb_to_dkl_planar(dist_srgb, self.width, self.height, display, da, drg, dvy);
-        let (jod, _) = self.score_internal_with_warm(false)?;
-        Ok(jod)
+        self.score_internal_with_warm(false)
     }
 
     /// Score against the warm reference + emit a diffmap.
@@ -724,8 +740,9 @@ impl Cvvdp {
         let display = self.params.display;
         let (_, _, _, da, drg, dvy) = scratch_dkl_planes(&mut self.scratch);
         srgb_to_dkl_planar(dist_srgb, self.width, self.height, display, da, drg, dvy);
-        let (jod, diff) = self.score_internal_with_warm(true)?;
-        *diffmap_out = diff.expect("with_diffmap=true returns Some");
+        let jod = self.score_internal_with_warm(true)?;
+        diffmap_out.clear();
+        diffmap_out.extend_from_slice(&self.scratch.diffmap_out);
         Ok(jod)
     }
 
@@ -778,8 +795,7 @@ impl Cvvdp {
             drg,
             dvy,
         );
-        let (jod, _) = self.score_internal(false)?;
-        Ok(jod)
+        self.score_internal(false)
     }
 
     /// As `score_from_linear_planes` but also returns the per-pixel
@@ -831,8 +847,9 @@ impl Cvvdp {
             drg,
             dvy,
         );
-        let (jod, diff) = self.score_internal(true)?;
-        *diffmap_out = diff.expect("with_diffmap=true returns Some");
+        let jod = self.score_internal(true)?;
+        diffmap_out.clear();
+        diffmap_out.extend_from_slice(&self.scratch.diffmap_out);
         Ok(jod)
     }
 
@@ -869,11 +886,12 @@ impl Cvvdp {
 
     /// Core: REF planes in `scratch.ref_*`, DIST planes in
     /// `scratch.dist_*`. Builds per-channel Weber pyramids, runs
-    /// CSF/masking/pool. Returns `(jod, diffmap_or_none)`.
-    fn score_internal(&mut self, want_diffmap: bool) -> Result<(f32, Option<Vec<f32>>)> {
+    /// CSF/masking/pool. Returns `jod` (writing the diffmap into
+    /// `self.scratch.diffmap_out` when `want_diffmap` is `true`).
+    fn score_internal(&mut self, want_diffmap: bool) -> Result<f32> {
         let w = self.width;
         let h = self.height;
-        let n_levels = band_frequencies(self.ppd, w, h).len();
+        let n_levels = self.freqs.len();
 
         // The 6 weber pyramid builds are fully independent. With rayon
         // each runs in parallel. Each pyramid build writes into a
@@ -925,11 +943,11 @@ impl Cvvdp {
                 WeberPyramid::empty(),
             ],
         );
-        let (jod, diffmap) = self.fold_bands(&ref_weber, &dist_weber, n_levels, w, h, want_diffmap);
+        let jod = self.fold_bands(&ref_weber, &dist_weber, n_levels, w, h, want_diffmap);
         // Stash back so the band buffer memory persists.
         self.scratch.weber_ref = ref_weber;
         self.scratch.weber_dist = dist_weber;
-        Ok((jod, diffmap))
+        Ok(jod)
     }
 
     /// Strip-major dispatcher for `score_strip`. Bypasses
@@ -1658,12 +1676,12 @@ impl Cvvdp {
         q_deep
     }
 
-    fn score_internal_with_warm(&mut self, want_diffmap: bool) -> Result<(f32, Option<Vec<f32>>)> {
+    fn score_internal_with_warm(&mut self, want_diffmap: bool) -> Result<f32> {
         // Build dist pyramids in parallel; REF pyramids come from
         // warm cache (scratch.weber_ref, populated by warm_reference).
         let w = self.width;
         let h = self.height;
-        let n_levels = band_frequencies(self.ppd, w, h).len();
+        let n_levels = self.freqs.len();
         build_one_side_dist_into(&mut self.scratch, w, h, n_levels);
 
         // weber_cache_dist is pre-allocated at `Scratch::new`, so its
@@ -1694,15 +1712,15 @@ impl Cvvdp {
                 WeberPyramid::empty(),
             ],
         );
-        let (jod, diffmap) = self.fold_bands(&ref_weber, &dist_weber, n_levels, w, h, want_diffmap);
+        let jod = self.fold_bands(&ref_weber, &dist_weber, n_levels, w, h, want_diffmap);
         self.scratch.weber_ref = ref_weber;
         self.scratch.weber_dist = dist_weber;
-        Ok((jod, diffmap))
+        Ok(jod)
     }
 
     /// The band-loop: applies CSF → masking → spatial pool per band
-    /// per channel, accumulates the per-pixel diffmap if requested,
-    /// then folds to scalar JOD. Mirrors host_scalar exactly.
+    /// per channel, accumulates the per-pixel diffmap into
+    /// `self.scratch.diffmap_out` if requested, then folds to scalar JOD.
     fn fold_bands(
         &mut self,
         ref_weber: &[WeberPyramid; 3],
@@ -1711,7 +1729,7 @@ impl Cvvdp {
         w: usize,
         h: usize,
         want_diffmap: bool,
-    ) -> (f32, Option<Vec<f32>>) {
+    ) -> f32 {
         #[cfg(feature = "parallel")]
         {
             // A 1-thread pool gets the sequential path — the par bridge
@@ -1741,8 +1759,7 @@ impl Cvvdp {
         w: usize,
         h: usize,
         want_diffmap: bool,
-    ) -> (f32, Option<Vec<f32>>) {
-        let freqs = band_frequencies(self.ppd, w, h);
+    ) -> f32 {
         let channels = [CsfChannel::A, CsfChannel::Rg, CsfChannel::Vy];
         // Phase 9.Z.B: strip pool config (None outside strip mode →
         // single-pass lp_norm_mean; Some(h_body) → row-strip walk).
@@ -1757,12 +1774,13 @@ impl Cvvdp {
             0
         };
 
-        let mut q_per_ch: Vec<[f32; 3]> = Vec::with_capacity(n_levels);
-        let mut accum = if want_diffmap {
-            Some(DiffmapAccum::new(w, h))
-        } else {
-            None
-        };
+        self.scratch.q_per_ch.clear();
+        if self.scratch.q_per_ch.capacity() < n_levels {
+            self.scratch.q_per_ch.reserve(n_levels);
+        }
+        if want_diffmap {
+            self.scratch.diffmap_accum.reset(w, h);
+        }
 
         // Reuse band_ws[0] as the single sequential scratch slot for
         // deep + baseband bands. For shallow bands (k < k_split), the
@@ -1784,7 +1802,7 @@ impl Cvvdp {
             let rho = if is_baseband {
                 CSF_BASEBAND_RHO
             } else {
-                freqs[k]
+                self.freqs[k]
             };
             let log_l_bkg_band = &ref_weber[0].log_l_bkg[k];
             debug_assert_eq!(log_l_bkg_band.len(), n_px);
@@ -1832,19 +1850,17 @@ impl Cvvdp {
                     &self.strip_dispatch_counter,
                     diffmap_d_out,
                 );
-                q_per_ch.push(q_band);
-                if let Some(acc) = accum.as_mut() {
-                    let ws = &mut self.scratch.band_ws[0];
-                    let d_per_ch: [Vec<f32>; 3] = [
-                        core::mem::take(&mut ws.d_a),
-                        core::mem::take(&mut ws.d_rg),
-                        core::mem::take(&mut ws.d_vy),
-                    ];
-                    accumulate_band_diffmap(acc, &d_per_ch, bw, bh, false, n_levels);
-                    let [da, drg, dvy] = d_per_ch;
-                    ws.d_a = da;
-                    ws.d_rg = drg;
-                    ws.d_vy = dvy;
+                self.scratch.q_per_ch.push(q_band);
+                if want_diffmap {
+                    let ws = &self.scratch.band_ws[0];
+                    accumulate_band_diffmap(
+                        &mut self.scratch.diffmap_accum,
+                        [&ws.d_a[..n_px], &ws.d_rg[..n_px], &ws.d_vy[..n_px]],
+                        bw,
+                        bh,
+                        false,
+                        n_levels,
+                    );
                 }
                 continue;
             }
@@ -1946,10 +1962,6 @@ impl Cvvdp {
             };
 
             // Spatial pool per channel using the workspace d_*.
-            // In strip mode the per-band d arrays are partitioned into
-            // row-strips and Σ safe_pow_lp accumulates across strips;
-            // bit-identical to lp_norm_mean(..) because the spatial
-            // pool is associative under row-order dispatch.
             let q_band = pool_band_3ch(
                 &ws.d_a[..n_px],
                 &ws.d_rg[..n_px],
@@ -1960,30 +1972,26 @@ impl Cvvdp {
                 strip_h_body,
                 &self.strip_dispatch_counter,
             );
-            q_per_ch.push(q_band);
+            self.scratch.q_per_ch.push(q_band);
 
-            // Accumulate diffmap. accumulate_band_diffmap takes
-            // `&[Vec<f32>; 3]` — move the workspace planes out and back
-            // (no clone; capacities persist across calls). `upsample_add`
-            // reads only the `[..bw*bh]` band window, so the grow-only
-            // tail is never observed.
-            if let Some(acc) = accum.as_mut() {
-                let d_per_ch: [Vec<f32>; 3] = [
-                    core::mem::take(&mut ws.d_a),
-                    core::mem::take(&mut ws.d_rg),
-                    core::mem::take(&mut ws.d_vy),
-                ];
-                accumulate_band_diffmap(acc, &d_per_ch, bw, bh, is_baseband, n_levels);
-                let [da, drg, dvy] = d_per_ch;
-                ws.d_a = da;
-                ws.d_rg = drg;
-                ws.d_vy = dvy;
+            if want_diffmap {
+                let ws = &self.scratch.band_ws[0];
+                accumulate_band_diffmap(
+                    &mut self.scratch.diffmap_accum,
+                    [&ws.d_a[..n_px], &ws.d_rg[..n_px], &ws.d_vy[..n_px]],
+                    bw,
+                    bh,
+                    is_baseband,
+                    n_levels,
+                );
             }
         }
 
-        let jod = do_pooling_and_jod_still_3ch(&q_per_ch);
-        let diffmap = accum.map(finalize_diffmap);
-        (jod, diffmap)
+        let jod = do_pooling_and_jod_still_3ch(&self.scratch.q_per_ch);
+        if want_diffmap {
+            finalize_diffmap_into(&self.scratch.diffmap_accum, &mut self.scratch.diffmap_out);
+        }
+        jod
     }
 
     /// Parallel band loop. Each band runs independently on a rayon
@@ -2007,39 +2015,27 @@ impl Cvvdp {
         w: usize,
         h: usize,
         want_diffmap: bool,
-    ) -> (f32, Option<Vec<f32>>) {
+    ) -> f32 {
         use rayon::prelude::*;
 
-        let freqs = band_frequencies(self.ppd, w, h);
-        let ppd_freqs: Vec<f32> = freqs.to_vec();
-        // Phase 9.Z.B: strip pool config snapshotted before the
-        // par_iter_mut borrow takes effect. Each band closure captures
-        // these by value (`Option<u32>` is `Copy`) / by reference
-        // (`&AtomicU32` is `Sync`).
+        let ppd_freqs: &[f32] = &self.freqs;
         let strip_h_body = self.strip_h_body.get();
         let strip_counter = &self.strip_dispatch_counter;
 
-        // Phase 9.Z.F chunk 4 wiring: pick K_SPLIT once for the whole
-        // band loop. Shallow levels (k < k_split) dispatch through the
-        // strip-major helper; deep levels use the legacy full-image
-        // path. In full mode k_split == 0 (no shallow levels).
         let k_split = if let Some(h_body) = strip_h_body {
             crate::strip::mode_b_k_split(h_body, n_levels as u32) as usize
         } else {
             0
         };
 
-        // Grow the per-band workspace vec to at least n_levels and
-        // borrow it mutably so each band closure gets its own slot.
         self.scratch.ensure_band_ws(n_levels);
         if k_split > 0 {
             self.scratch.ensure_strip_band_ws(k_split);
         }
-        // Split-borrow: shallow indices [0, k_split) use strip_band_ws
-        // slots; deep indices [k_split, n_levels) use band_ws slots.
-        // Diffmap (if requested) at shallow levels also writes into
-        // band_ws[k].d_* for the full-band per-pixel storage that
-        // accumulate_band_diffmap expects.
+        self.scratch.q_per_ch.clear();
+        self.scratch.q_per_ch.resize(n_levels, [0.0; 3]);
+        let (shallow_q, deep_q) = self.scratch.q_per_ch[..n_levels].split_at_mut(k_split);
+
         let (shallow_band_ws, deep_band_ws) =
             self.scratch.band_ws[..n_levels].split_at_mut(k_split);
         let shallow_strip_ws: Option<&mut [StripBandWorkspace]> = if k_split > 0 {
@@ -2054,165 +2050,136 @@ impl Cvvdp {
             None
         };
 
-        // Each band's result: (q_per_ch, optional accumulated diffmap).
-        // Run shallow + deep in parallel via rayon::join so both pools
-        // make progress; within each, par_iter_mut over its band slots.
         let n_deep = n_levels - k_split;
 
-        let process_deep_band =
-            |k_deep_local: usize, ws: &mut BandWorkspace| -> ([f32; 3], Option<DiffmapAccum>) {
-                let k = k_split + k_deep_local;
-                let is_first = k == 0;
-                let is_baseband = k == n_levels - 1;
-                let band_mul: f32 = if is_first || is_baseband { 1.0 } else { 2.0 };
-                let rho = if is_baseband {
-                    CSF_BASEBAND_RHO
-                } else {
-                    ppd_freqs[k]
-                };
-                let bw = ref_weber[0].bands[k].w;
-                let bh = ref_weber[0].bands[k].h;
-                let n_px = bw * bh;
-                let log_l_bkg_band = &ref_weber[0].log_l_bkg[k];
-                debug_assert_eq!(log_l_bkg_band.len(), n_px);
+        let process_deep_band = |k_deep_local: usize, ws: &mut BandWorkspace| -> [f32; 3] {
+            let k = k_split + k_deep_local;
+            let is_first = k == 0;
+            let is_baseband = k == n_levels - 1;
+            let band_mul: f32 = if is_first || is_baseband { 1.0 } else { 2.0 };
+            let rho = if is_baseband {
+                CSF_BASEBAND_RHO
+            } else {
+                ppd_freqs[k]
+            };
+            let bw = ref_weber[0].bands[k].w;
+            let bh = ref_weber[0].bands[k].h;
+            let n_px = bw * bh;
+            let log_l_bkg_band = &ref_weber[0].log_l_bkg[k];
+            debug_assert_eq!(log_l_bkg_band.len(), n_px);
 
-                let logs_row_a = precompute_logs_row(rho, CsfChannel::A);
-                let logs_row_rg = precompute_logs_row(rho, CsfChannel::Rg);
-                let logs_row_vy = precompute_logs_row(rho, CsfChannel::Vy);
-                debug_assert_eq!(logs_row_a.len(), N_L_BKG);
+            let logs_row_a = precompute_logs_row(rho, CsfChannel::A);
+            let logs_row_rg = precompute_logs_row(rho, CsfChannel::Rg);
+            let logs_row_vy = precompute_logs_row(rho, CsfChannel::Vy);
+            debug_assert_eq!(logs_row_a.len(), N_L_BKG);
 
-                let ref_a_band = &ref_weber[0].bands[k].data;
-                let ref_rg_band = &ref_weber[1].bands[k].data;
-                let ref_vy_band = &ref_weber[2].bands[k].data;
-                let dis_a_band = &dist_weber[0].bands[k].data;
-                let dis_rg_band = &dist_weber[1].bands[k].data;
-                let dis_vy_band = &dist_weber[2].bands[k].data;
+            let ref_a_band = &ref_weber[0].bands[k].data;
+            let ref_rg_band = &ref_weber[1].bands[k].data;
+            let ref_vy_band = &ref_weber[2].bands[k].data;
+            let dis_a_band = &dist_weber[0].bands[k].data;
+            let dis_rg_band = &dist_weber[1].bands[k].data;
+            let dis_vy_band = &dist_weber[2].bands[k].data;
 
-                // Grow-only sizing: keep the high-water length across
-                // bands so `resize` can't truncate then memset on
-                // every regrow — the kernels overwrite `[..n_px]`.
-                if is_baseband {
-                    for v in [&mut ws.d_a, &mut ws.d_rg, &mut ws.d_vy] {
-                        if v.len() < n_px {
-                            v.resize(n_px, 0.0);
-                        }
+            if is_baseband {
+                for v in [&mut ws.d_a, &mut ws.d_rg, &mut ws.d_vy] {
+                    if v.len() < n_px {
+                        v.resize(n_px, 0.0);
                     }
-                    apply_csf_diffs(
-                        log_l_bkg_band,
-                        [&logs_row_a, &logs_row_rg, &logs_row_vy],
-                        [ref_a_band, ref_rg_band, ref_vy_band],
-                        [dis_a_band, dis_rg_band, dis_vy_band],
-                        [
-                            &mut ws.d_a[..n_px],
-                            &mut ws.d_rg[..n_px],
-                            &mut ws.d_vy[..n_px],
-                        ],
-                    );
-                } else {
-                    for v in [
-                        &mut ws.t_p_a,
-                        &mut ws.t_p_rg,
-                        &mut ws.t_p_vy,
-                        &mut ws.r_p_a,
-                        &mut ws.r_p_rg,
-                        &mut ws.r_p_vy,
-                    ] {
-                        if v.len() < n_px {
-                            v.resize(n_px, 0.0);
-                        }
-                    }
-                    apply_csf_pairs(
-                        log_l_bkg_band,
-                        [&logs_row_a, &logs_row_rg, &logs_row_vy],
-                        [ref_a_band, ref_rg_band, ref_vy_band],
-                        [dis_a_band, dis_rg_band, dis_vy_band],
-                        [
-                            &mut ws.r_p_a[..n_px],
-                            &mut ws.r_p_rg[..n_px],
-                            &mut ws.r_p_vy[..n_px],
-                        ],
-                        [
-                            &mut ws.t_p_a[..n_px],
-                            &mut ws.t_p_rg[..n_px],
-                            &mut ws.t_p_vy[..n_px],
-                        ],
-                        band_mul,
-                    );
-                    let t_p_taken: [Vec<f32>; 3] = [
-                        core::mem::take(&mut ws.t_p_a),
-                        core::mem::take(&mut ws.t_p_rg),
-                        core::mem::take(&mut ws.t_p_vy),
-                    ];
-                    let r_p_taken: [Vec<f32>; 3] = [
-                        core::mem::take(&mut ws.r_p_a),
-                        core::mem::take(&mut ws.r_p_rg),
-                        core::mem::take(&mut ws.r_p_vy),
-                    ];
-                    mult_mutual_band_into(
-                        &t_p_taken,
-                        &r_p_taken,
-                        bw,
-                        bh,
-                        &mut ws.d_a,
-                        &mut ws.d_rg,
-                        &mut ws.d_vy,
-                        &mut ws.m_mm_a,
-                        &mut ws.m_mm_rg,
-                        &mut ws.m_mm_vy,
-                        &mut ws.term_a,
-                        &mut ws.term_rg,
-                        &mut ws.term_vy,
-                        &mut ws.pu_h,
-                    );
-                    let [t_a, t_rg, t_vy] = t_p_taken;
-                    let [r_a, r_rg, r_vy] = r_p_taken;
-                    ws.t_p_a = t_a;
-                    ws.t_p_rg = t_rg;
-                    ws.t_p_vy = t_vy;
-                    ws.r_p_a = r_a;
-                    ws.r_p_rg = r_rg;
-                    ws.r_p_vy = r_vy;
                 }
-
-                let q_band = pool_band_3ch(
-                    &ws.d_a[..n_px],
-                    &ws.d_rg[..n_px],
-                    &ws.d_vy[..n_px],
+                apply_csf_diffs(
+                    log_l_bkg_band,
+                    [&logs_row_a, &logs_row_rg, &logs_row_vy],
+                    [ref_a_band, ref_rg_band, ref_vy_band],
+                    [dis_a_band, dis_rg_band, dis_vy_band],
+                    [
+                        &mut ws.d_a[..n_px],
+                        &mut ws.d_rg[..n_px],
+                        &mut ws.d_vy[..n_px],
+                    ],
+                );
+            } else {
+                for v in [
+                    &mut ws.t_p_a,
+                    &mut ws.t_p_rg,
+                    &mut ws.t_p_vy,
+                    &mut ws.r_p_a,
+                    &mut ws.r_p_rg,
+                    &mut ws.r_p_vy,
+                ] {
+                    if v.len() < n_px {
+                        v.resize(n_px, 0.0);
+                    }
+                }
+                apply_csf_pairs(
+                    log_l_bkg_band,
+                    [&logs_row_a, &logs_row_rg, &logs_row_vy],
+                    [ref_a_band, ref_rg_band, ref_vy_band],
+                    [dis_a_band, dis_rg_band, dis_vy_band],
+                    [
+                        &mut ws.r_p_a[..n_px],
+                        &mut ws.r_p_rg[..n_px],
+                        &mut ws.r_p_vy[..n_px],
+                    ],
+                    [
+                        &mut ws.t_p_a[..n_px],
+                        &mut ws.t_p_rg[..n_px],
+                        &mut ws.t_p_vy[..n_px],
+                    ],
+                    band_mul,
+                );
+                let t_p_taken: [Vec<f32>; 3] = [
+                    core::mem::take(&mut ws.t_p_a),
+                    core::mem::take(&mut ws.t_p_rg),
+                    core::mem::take(&mut ws.t_p_vy),
+                ];
+                let r_p_taken: [Vec<f32>; 3] = [
+                    core::mem::take(&mut ws.r_p_a),
+                    core::mem::take(&mut ws.r_p_rg),
+                    core::mem::take(&mut ws.r_p_vy),
+                ];
+                mult_mutual_band_into(
+                    &t_p_taken,
+                    &r_p_taken,
                     bw,
                     bh,
-                    k,
-                    strip_h_body,
-                    strip_counter,
+                    &mut ws.d_a,
+                    &mut ws.d_rg,
+                    &mut ws.d_vy,
+                    &mut ws.m_mm_a,
+                    &mut ws.m_mm_rg,
+                    &mut ws.m_mm_vy,
+                    &mut ws.term_a,
+                    &mut ws.term_rg,
+                    &mut ws.term_vy,
+                    &mut ws.pu_h,
                 );
+                let [t_a, t_rg, t_vy] = t_p_taken;
+                let [r_a, r_rg, r_vy] = r_p_taken;
+                ws.t_p_a = t_a;
+                ws.t_p_rg = t_rg;
+                ws.t_p_vy = t_vy;
+                ws.r_p_a = r_a;
+                ws.r_p_rg = r_rg;
+                ws.r_p_vy = r_vy;
+            }
 
-                let band_accum = if want_diffmap {
-                    let mut acc = DiffmapAccum::new(w, h);
-                    let d_per_ch: [Vec<f32>; 3] = [
-                        core::mem::take(&mut ws.d_a),
-                        core::mem::take(&mut ws.d_rg),
-                        core::mem::take(&mut ws.d_vy),
-                    ];
-                    accumulate_band_diffmap(&mut acc, &d_per_ch, bw, bh, is_baseband, n_levels);
-                    let [da, drg, dvy] = d_per_ch;
-                    ws.d_a = da;
-                    ws.d_rg = drg;
-                    ws.d_vy = dvy;
-                    Some(acc)
-                } else {
-                    None
-                };
-
-                (q_band, band_accum)
-            };
+            pool_band_3ch(
+                &ws.d_a[..n_px],
+                &ws.d_rg[..n_px],
+                &ws.d_vy[..n_px],
+                bw,
+                bh,
+                k,
+                strip_h_body,
+                strip_counter,
+            )
+        };
 
         let process_shallow_band = |k: usize,
                                     sws: &mut StripBandWorkspace,
                                     bws_for_diff: &mut BandWorkspace|
-         -> ([f32; 3], Option<DiffmapAccum>) {
+         -> [f32; 3] {
             debug_assert!(k < k_split);
-            // Shallow strip bands are never the baseband (k_split's
-            // design table caps it at log2(h_body / 12) + 1, well
-            // below n_levels - 1 for realistic h_body).
             debug_assert!(
                 k != n_levels - 1,
                 "k_split should never include the baseband"
@@ -2232,10 +2199,6 @@ impl Cvvdp {
 
             let h_body = strip_h_body.expect("strip mode active when processing shallow band");
 
-            // For diffmap, allocate the full-band d_* in the BandWorkspace
-            // so accumulate_band_diffmap can read them. Pass references
-            // to process_shallow_strip_band, which writes per-strip body
-            // rows into them.
             let diffmap_d_out: Option<(&mut Vec<f32>, &mut Vec<f32>, &mut Vec<f32>)> =
                 if want_diffmap {
                     Some((
@@ -2247,7 +2210,7 @@ impl Cvvdp {
                     None
                 };
 
-            let q_band = process_shallow_strip_band(
+            process_shallow_strip_band(
                 sws,
                 ref_a_band,
                 ref_rg_band,
@@ -2265,86 +2228,62 @@ impl Cvvdp {
                 k_split as u32,
                 strip_counter,
                 diffmap_d_out,
-            );
-
-            let band_accum = if want_diffmap {
-                let mut acc = DiffmapAccum::new(w, h);
-                let d_per_ch: [Vec<f32>; 3] = [
-                    core::mem::take(&mut bws_for_diff.d_a),
-                    core::mem::take(&mut bws_for_diff.d_rg),
-                    core::mem::take(&mut bws_for_diff.d_vy),
-                ];
-                accumulate_band_diffmap(&mut acc, &d_per_ch, bw, bh, false, n_levels);
-                let [da, drg, dvy] = d_per_ch;
-                bws_for_diff.d_a = da;
-                bws_for_diff.d_rg = drg;
-                bws_for_diff.d_vy = dvy;
-                Some(acc)
-            } else {
-                None
-            };
-
-            (q_band, band_accum)
+            )
         };
 
-        // Run shallow + deep band-fold halves in parallel via rayon::join.
-        // Each half does its own par_iter_mut over its band slot vector.
-        type BandFold = ([f32; 3], Option<DiffmapAccum>);
-        let (shallow_results, deep_results): (Vec<BandFold>, Vec<BandFold>) = rayon::join(
+        rayon::join(
             || {
                 if k_split == 0 {
-                    return Vec::new();
+                    return;
                 }
-                // shallow_strip_ws is Some when k_split > 0
                 let sws_slice = shallow_strip_ws.expect("shallow_strip_ws Some when k_split > 0");
-                // Zip strip_band_ws[k] with shallow_band_ws[k] (the per-band
-                // BandWorkspace slot, used only for full-band diffmap d_*
-                // storage when diffmap is requested).
                 sws_slice
                     .par_iter_mut()
                     .zip(shallow_band_ws.par_iter_mut())
+                    .zip(shallow_q.par_iter_mut())
                     .enumerate()
-                    .map(|(k, (sws, bws))| process_shallow_band(k, sws, bws))
-                    .collect()
+                    .for_each(|(k, ((sws, bws), q_out))| {
+                        *q_out = process_shallow_band(k, sws, bws);
+                    });
             },
             || {
                 if n_deep == 0 {
-                    return Vec::new();
+                    return;
                 }
                 deep_band_ws
                     .par_iter_mut()
+                    .zip(deep_q.par_iter_mut())
                     .enumerate()
-                    .map(|(k_deep_local, ws)| process_deep_band(k_deep_local, ws))
-                    .collect()
+                    .for_each(|(k_deep_local, (ws, q_out))| {
+                        *q_out = process_deep_band(k_deep_local, ws);
+                    });
             },
         );
 
-        let band_results: Vec<([f32; 3], Option<DiffmapAccum>)> =
-            shallow_results.into_iter().chain(deep_results).collect();
-
-        let q_per_ch: Vec<[f32; 3]> = band_results.iter().map(|(q, _)| *q).collect();
-
-        let merged_accum = if want_diffmap {
-            // Reduce the per-band per-pixel-per-channel accumulators by
-            // summing each channel plane.
-            let mut merged = DiffmapAccum::new(w, h);
-            for (_, opt_acc) in &band_results {
-                if let Some(acc) = opt_acc {
-                    for c in 0..3 {
-                        for i in 0..w * h {
-                            merged.channels[c][i] += acc.channels[c][i];
-                        }
-                    }
-                }
+        let jod = do_pooling_and_jod_still_3ch(&self.scratch.q_per_ch);
+        if want_diffmap {
+            // Each band's masked error is already intact in `band_ws[k].d_*`.
+            // Accumulate directly into the single persistent `diffmap_accum`
+            // in exact band order `0..n_levels` (identical FP addition order,
+            // zero per-band full-image DiffmapAccum allocations).
+            self.scratch.diffmap_accum.reset(w, h);
+            for k in 0..n_levels {
+                let bw = ref_weber[0].bands[k].w;
+                let bh = ref_weber[0].bands[k].h;
+                let n_px = bw * bh;
+                let ws = &self.scratch.band_ws[k];
+                accumulate_band_diffmap(
+                    &mut self.scratch.diffmap_accum,
+                    [&ws.d_a[..n_px], &ws.d_rg[..n_px], &ws.d_vy[..n_px]],
+                    bw,
+                    bh,
+                    k == n_levels - 1,
+                    n_levels,
+                );
             }
-            Some(merged)
-        } else {
-            None
-        };
-
-        let jod = do_pooling_and_jod_still_3ch(&q_per_ch);
-        let diffmap = merged_accum.map(finalize_diffmap);
-        (jod, diffmap)
+            finalize_diffmap_into(&self.scratch.diffmap_accum, &mut self.scratch.diffmap_out);
+        }
+        jod
     }
 
     /// Drop the warm reference cache. The scratch buffers themselves
@@ -2520,69 +2459,108 @@ impl Cvvdp {
             .store(0, core::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Score from `zenpixels::PixelView` references — converts the
-    /// input to the `RGB8_SRGB` descriptor first via
-    /// `zenpixels_convert`, then dispatches to [`Cvvdp::score`].
+    /// Score directly from `zenpixels::PixelView` references.
     ///
-    /// Use this when the caller already holds a `PixelView` (e.g.
-    /// from a decoder / processor that emits zenpixels-typed
-    /// pixel data). For raw `&[u8]` callers, prefer `score` to
-    /// skip the trivial copy.
+    /// Packed, strided, and banded `RGB8_SRGB` views are read row-wise straight
+    /// into the DKL scratch planes with zero intermediate copies or heap
+    /// allocations. Any other supported format converts row-by-row through
+    /// `zenpixels_convert::RowPlan` using a single reusable scratch row.
     #[cfg(feature = "pixels")]
     pub fn score_pixels(
         &mut self,
         reference: zenpixels::PixelView<'_>,
         distorted: zenpixels::PixelView<'_>,
     ) -> Result<f32> {
-        let ref_buf = to_srgb_rgb8(&reference, self.width as u32, self.height as u32)?;
-        let dis_buf = to_srgb_rgb8(&distorted, self.width as u32, self.height as u32)?;
-        self.score(&ref_buf, &dis_buf)
+        let w = self.width as u32;
+        let h = self.height as u32;
+        let expected = self.width * self.height * 3;
+        for view in [&reference, &distorted] {
+            if view.width() != w || view.height() != h {
+                return Err(Error::DimensionMismatch {
+                    expected,
+                    got: (view.width() as usize) * (view.height() as usize) * 3,
+                });
+            }
+            if !view.orientation().is_identity() {
+                return Err(Error::UnsupportedPixelFormat);
+            }
+        }
+        self.warm_active = false;
+        let target = &zenpixels::PixelFormat::RGB8_SRGB;
+        let ref_is_srgb8 = reference.format() == target;
+        let dist_is_srgb8 = distorted.format() == target;
+        if ref_is_srgb8 && dist_is_srgb8 {
+            let row_bytes = self.width * 3;
+            if (0..h).all(|y| reference.row(y)[..row_bytes] == distorted.row(y)[..row_bytes]) {
+                return Ok(10.0);
+            }
+            let display = self.params.display;
+            let (ra, rrg, rvy, da, drg, dvy) = scratch_dkl_planes(&mut self.scratch);
+            srgb_view_to_dkl_planar(&reference, display, ra, rrg, rvy);
+            srgb_view_to_dkl_planar(&distorted, display, da, drg, dvy);
+            return self.score_internal(false);
+        }
+        let policy = zenpixels_convert::ConvertPolicy::permissive();
+        let ref_plan = if ref_is_srgb8 {
+            None
+        } else {
+            Some(
+                zenpixels_convert::RowPlan::build(reference.format(), target, &policy, None)
+                    .map_err(|_| Error::UnsupportedPixelFormat)?,
+            )
+        };
+        let dist_plan = if dist_is_srgb8 {
+            None
+        } else {
+            Some(
+                zenpixels_convert::RowPlan::build(distorted.format(), target, &policy, None)
+                    .map_err(|_| Error::UnsupportedPixelFormat)?,
+            )
+        };
+        let display = self.params.display;
+        let Scratch {
+            ref_a,
+            ref_rg,
+            ref_vy,
+            dist_a,
+            dist_rg,
+            dist_vy,
+            pixel_row_buf,
+            ..
+        } = &mut self.scratch;
+        if let Some(plan) = &ref_plan {
+            converted_view_to_dkl_planar(
+                &reference,
+                plan,
+                pixel_row_buf,
+                display,
+                ref_a,
+                ref_rg,
+                ref_vy,
+            )
+            .map_err(|_| Error::UnsupportedPixelFormat)?;
+        } else {
+            srgb_view_to_dkl_planar(&reference, display, ref_a, ref_rg, ref_vy);
+        }
+        if let Some(plan) = &dist_plan {
+            converted_view_to_dkl_planar(
+                &distorted,
+                plan,
+                pixel_row_buf,
+                display,
+                dist_a,
+                dist_rg,
+                dist_vy,
+            )
+            .map_err(|_| Error::UnsupportedPixelFormat)?;
+        } else {
+            srgb_view_to_dkl_planar(&distorted, display, dist_a, dist_rg, dist_vy);
+        }
+        if ref_a == dist_a && ref_rg == dist_rg && ref_vy == dist_vy {
+            return Ok(10.0);
+        }
+        self.score_internal(false)
     }
-}
-
-#[cfg(feature = "pixels")]
-fn to_srgb_rgb8(s: &zenpixels::PixelView<'_>, expected_w: u32, expected_h: u32) -> Result<Vec<u8>> {
-    if s.width() != expected_w || s.height() != expected_h {
-        let expected = (expected_w as usize) * (expected_h as usize) * 3;
-        let got = (s.width() as usize) * (s.height() as usize) * 3;
-        return Err(Error::DimensionMismatch { expected, got });
-    }
-    let target = &zenpixels::PixelFormat::RGB8_SRGB;
-    if s.format() == target {
-        return s
-            .to_contiguous_bytes()
-            .map(|c| c.into_owned())
-            .map_err(|_| Error::DimensionMismatch {
-                expected: (expected_w as usize) * (expected_h as usize) * 3,
-                got: (s.width() as usize) * (s.height() as usize) * 3,
-            });
-    }
-    convert_to_srgb_rgb8(s, target).map_err(|_| Error::DimensionMismatch {
-        expected: (expected_w as usize) * (expected_h as usize) * 3,
-        got: (s.width() as usize) * (s.height() as usize) * 3,
-    })
-}
-
-#[cfg(feature = "pixels")]
-fn convert_to_srgb_rgb8(
-    s: &zenpixels::PixelView<'_>,
-    target: &zenpixels::PixelFormat,
-) -> core::result::Result<Vec<u8>, zenpixels_convert::ConvertError> {
-    use zenpixels_convert::{ConvertPolicy, RowPlan};
-    let policy = ConvertPolicy::permissive();
-    let plan = RowPlan::build(s.format(), target, &policy, None).map_err(|e| e.decompose().0)?;
-    let w = s.width();
-    let h = s.height();
-    let row_bytes = (w as usize) * target.layout().bytes_per_pixel();
-    let mut out = alloc::vec![0u8; row_bytes * (h as usize)];
-    for y in 0..h {
-        let src_row = s.row(y);
-        let start = (y as usize) * row_bytes;
-        let dst_row = &mut out[start..start + row_bytes];
-        plan.convert_row(src_row, dst_row, w)
-            .map_err(|e| e.decompose().0)?;
-    }
-    Ok(out)
 }
 
 /// 6-tuple of `&mut Vec<f32>` over the per-side DKL plane scratch
@@ -4370,7 +4348,9 @@ impl Error {
                 za::ErrorKind::TooSmall
             }
             Error::InvalidFps => za::ErrorKind::InvalidConfig,
-            Error::MixedSampleTypes => za::ErrorKind::UnsupportedInput,
+            Error::MixedSampleTypes | Error::UnsupportedPixelFormat => {
+                za::ErrorKind::UnsupportedInput
+            }
         }
     }
 }

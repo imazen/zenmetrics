@@ -210,6 +210,44 @@ impl<'a> LinearPlanes<'a> {
     }
 }
 
+/// Internal planar linear-RGB view supporting both uniform-stride [`LinearPlanes`]
+/// and independently-strided `zenpixels::TypedGridView<f32>` planes zero-copy.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StridedPlanes<'a> {
+    Uniform(LinearPlanes<'a>),
+    #[cfg(feature = "zenpsy")]
+    Grids([zenpixels::TypedGridView<'a, f32>; 3]),
+}
+
+impl<'a> StridedPlanes<'a> {
+    #[inline]
+    pub(crate) fn width(&self) -> usize {
+        match self {
+            Self::Uniform(p) => p.width,
+            #[cfg(feature = "zenpsy")]
+            Self::Grids(g) => g[0].width() as usize,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn height(&self) -> usize {
+        match self {
+            Self::Uniform(p) => p.height,
+            #[cfg(feature = "zenpsy")]
+            Self::Grids(g) => g[0].height() as usize,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn row(&self, c: usize, y: usize) -> &'a [f32] {
+        match self {
+            Self::Uniform(p) => p.row(c, y),
+            #[cfg(feature = "zenpsy")]
+            Self::Grids(g) => g[c].row(y as u32),
+        }
+    }
+}
+
 /// Combined ColorVideoVDP score: higher-is-better `jod` (`10.0` = identical) and
 /// lower-is-better pre-JOD `distortion` (`0.0` = identical).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1081,8 +1119,16 @@ impl IncrementalRef {
         geometry: DisplayGeometry,
         reference: LinearPlanes<'_>,
     ) -> Result<Self> {
-        let width = reference.width;
-        let height = reference.height;
+        Self::new_strided(display, geometry, StridedPlanes::Uniform(reference))
+    }
+
+    pub(crate) fn new_strided(
+        display: DisplayModel,
+        geometry: DisplayGeometry,
+        reference: StridedPlanes<'_>,
+    ) -> Result<Self> {
+        let width = reference.width();
+        let height = reference.height();
         let ppd = geometry.pixels_per_degree();
         let freqs = if width.min(height) >= 4 {
             band_frequencies(ppd, width, height)
@@ -1282,6 +1328,14 @@ impl IncrementalRef {
         Self::new(preset.model(), preset.geometry(), reference)
     }
 
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn from_preset_strided(
+        preset: crate::display::DisplayPreset,
+        reference: StridedPlanes<'_>,
+    ) -> Result<Self> {
+        Self::new_strided(preset.model(), preset.geometry(), reference)
+    }
+
     /// Image width in pixels.
     #[inline]
     #[must_use]
@@ -1369,6 +1423,8 @@ pub struct FrameWorkspace {
     m_mm: [Vec<f32>; 3],
     d_out: [Vec<f32>; 3],
     pad: Vec<f32>,
+    band_sums: Vec<[f64; 3]>,
+    band_pixels: Vec<usize>,
 }
 
 impl FrameWorkspace {
@@ -1384,10 +1440,18 @@ impl FrameWorkspace {
         reference: &IncrementalRef,
         candidate: LinearPlanes<'_>,
     ) -> Result<CvvdpScore> {
-        if candidate.width != reference.width || candidate.height != reference.height {
+        self.compare_strided(reference, StridedPlanes::Uniform(candidate))
+    }
+
+    pub(crate) fn compare_strided(
+        &mut self,
+        reference: &IncrementalRef,
+        candidate: StridedPlanes<'_>,
+    ) -> Result<CvvdpScore> {
+        if candidate.width() != reference.width || candidate.height() != reference.height {
             return Err(Error::DimensionMismatch {
                 expected: reference.width * reference.height * 3,
-                got: candidate.width * candidate.height * 3,
+                got: candidate.width() * candidate.height() * 3,
             });
         }
         let n_levels = reference.bands.len();
@@ -1449,14 +1513,14 @@ impl FrameWorkspace {
             powf_const(SAFE_EPS, MASK_Q[2]),
         ];
 
-        let mut band_sums = Vec::with_capacity(n_levels);
-        let mut band_pixels = Vec::with_capacity(n_levels);
+        self.band_sums.clear();
+        self.band_pixels.clear();
 
         for k in 0..n_levels {
             let rb = &reference.bands[k];
             let (bw, bh) = (rb.w, rb.h);
             let npix = bw * bh;
-            band_pixels.push(npix);
+            self.band_pixels.push(npix);
             let is_baseband = k + 1 == n_levels;
 
             if is_baseband {
@@ -1476,7 +1540,7 @@ impl FrameWorkspace {
                     }
                     sums[c] = acc;
                 }
-                band_sums.push(sums);
+                self.band_sums.push(sums);
                 continue;
             }
 
@@ -1616,10 +1680,10 @@ impl FrameWorkspace {
                     sums[c] += acc;
                 }
             }
-            band_sums.push(sums);
+            self.band_sums.push(sums);
         }
 
-        Ok(pool_band_l2_sums(&band_sums, &band_pixels))
+        Ok(pool_band_l2_sums(&self.band_sums, &self.band_pixels))
     }
 }
 
@@ -1777,10 +1841,17 @@ pub struct IncrementalState {
 impl IncrementalState {
     /// Build an initial incremental state for `initial` against `reference`.
     pub fn new(reference: &IncrementalRef, initial: LinearPlanes<'_>) -> Result<Self> {
-        if initial.width != reference.width || initial.height != reference.height {
+        Self::new_strided(reference, StridedPlanes::Uniform(initial))
+    }
+
+    pub(crate) fn new_strided(
+        reference: &IncrementalRef,
+        initial: StridedPlanes<'_>,
+    ) -> Result<Self> {
+        if initial.width() != reference.width || initial.height() != reference.height {
             return Err(Error::DimensionMismatch {
                 expected: reference.width * reference.height * 3,
-                got: initial.width * initial.height * 3,
+                got: initial.width() * initial.height() * 3,
             });
         }
         let n_levels = reference.bands.len();
@@ -1865,7 +1936,7 @@ impl IncrementalState {
         if rect.is_empty() {
             return Ok(self.score);
         }
-        self.write_scale0_full(reference, candidate, rect);
+        self.write_scale0_full(reference, StridedPlanes::Uniform(candidate), rect);
         self.propagate(reference, rect, None);
         Ok(self.score)
     }
@@ -1894,7 +1965,7 @@ impl IncrementalState {
             return Ok(self.score);
         }
         self.save_gauss_rect(0, rect, &mut checkpoint.gauss_data);
-        self.write_scale0_full(reference, candidate, rect);
+        self.write_scale0_full(reference, StridedPlanes::Uniform(candidate), rect);
         self.propagate(reference, rect, Some(checkpoint));
         Ok(self.score)
     }
@@ -1908,6 +1979,21 @@ impl IncrementalState {
         patch: LinearPlanes<'_>,
         checkpoint: &mut Checkpoint,
     ) -> Result<CvvdpScore> {
+        self.update_patch_checkpointed_strided(
+            reference,
+            rect,
+            StridedPlanes::Uniform(patch),
+            checkpoint,
+        )
+    }
+
+    pub(crate) fn update_patch_checkpointed_strided(
+        &mut self,
+        reference: &IncrementalRef,
+        rect: Rect,
+        patch: StridedPlanes<'_>,
+        checkpoint: &mut Checkpoint,
+    ) -> Result<CvvdpScore> {
         let rect = rect.clamp(reference.width, reference.height);
         checkpoint.active = true;
         checkpoint.bands.clear();
@@ -1917,10 +2003,10 @@ impl IncrementalState {
         if rect.is_empty() {
             return Ok(self.score);
         }
-        if patch.width != rect.width() || patch.height != rect.height() {
+        if patch.width() != rect.width() || patch.height() != rect.height() {
             return Err(Error::DimensionMismatch {
                 expected: rect.width() * rect.height() * 3,
-                got: patch.width * patch.height * 3,
+                got: patch.width() * patch.height() * 3,
             });
         }
         self.save_gauss_rect(0, rect, &mut checkpoint.gauss_data);
@@ -1936,14 +2022,23 @@ impl IncrementalState {
         rect: Rect,
         patch: LinearPlanes<'_>,
     ) -> Result<CvvdpScore> {
+        self.update_patch_strided(reference, rect, StridedPlanes::Uniform(patch))
+    }
+
+    pub(crate) fn update_patch_strided(
+        &mut self,
+        reference: &IncrementalRef,
+        rect: Rect,
+        patch: StridedPlanes<'_>,
+    ) -> Result<CvvdpScore> {
         let rect = rect.clamp(reference.width, reference.height);
         if rect.is_empty() {
             return Ok(self.score);
         }
-        if patch.width != rect.width() || patch.height != rect.height() {
+        if patch.width() != rect.width() || patch.height() != rect.height() {
             return Err(Error::DimensionMismatch {
                 expected: rect.width() * rect.height() * 3,
-                got: patch.width * patch.height * 3,
+                got: patch.width() * patch.height() * 3,
             });
         }
         self.write_scale0_patch(reference, rect, patch);
@@ -2016,7 +2111,7 @@ impl IncrementalState {
     fn write_scale0_full(
         &mut self,
         reference: &IncrementalRef,
-        candidate: LinearPlanes<'_>,
+        candidate: StridedPlanes<'_>,
         rect: Rect,
     ) {
         let w = self.levels[0].w;
@@ -2043,7 +2138,7 @@ impl IncrementalState {
         &mut self,
         reference: &IncrementalRef,
         rect: Rect,
-        patch: LinearPlanes<'_>,
+        patch: StridedPlanes<'_>,
     ) {
         let w = self.levels[0].w;
         let rw = rect.width();

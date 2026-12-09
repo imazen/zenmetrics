@@ -92,6 +92,7 @@ pub(crate) fn join2<A: Send, B: Send>(
 /// the band — the closure keeps the full source and indexes by
 /// absolute row while writing the band-relative slice. Serial
 /// (`nb == 1`) calls `f(0, dst)` — the exact pre-banding path.
+#[allow(dead_code)]
 #[inline]
 pub(crate) fn map_rows(dst: &mut [f32], w: usize, f: impl Fn(usize, &mut [f32]) + Send + Sync) {
     #[cfg(feature = "parallel")]
