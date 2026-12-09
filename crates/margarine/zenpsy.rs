@@ -7,13 +7,14 @@ use api::zenpixels::PixelRect;
 use zenpsy_api::{self as api, helpers, *};
 
 const FAMILY: &str = "margarine";
-const SPECS: [ScoreSpec; 5] = [
+static SPECS: [ScoreSpec; 5] = [
     ScoreSpec::new("max", Direction::Lower).with_perfect(0.0),
     ScoreSpec::new("p1", Direction::Lower).with_perfect(0.0),
     ScoreSpec::new("p2", Direction::Lower).with_perfect(0.0),
     ScoreSpec::new("p3", Direction::Lower).with_perfect(0.0),
     ScoreSpec::new("p6", Direction::Lower).with_perfect(0.0),
 ];
+static MAP_SPECS: [ScoreSpec; 1] = [ScoreSpec::new("diffmap", Direction::Lower).with_perfect(0.0)];
 fn native(e: RdoError) -> whereat::At<MetricError> {
     let kind = match e {
         RdoError::Resource(_) => ErrorKind::Resource,
@@ -59,7 +60,7 @@ fn assessment(result: RdoEvaluation) -> MetricResult<helpers::Assessment> {
     let mut maps = helpers::reserved(usize::from(result.diffmap.is_some()))?;
     if let Some(map) = result.diffmap {
         maps.push(helpers::MapData::new(
-            ScoreSpec::new("diffmap", Direction::Lower).with_perfect(0.0),
+            MAP_SPECS[0].clone(),
             map,
             (result.width, result.height),
             result.width,
@@ -84,20 +85,17 @@ fn with_input_inner<T>(
 ) -> MetricResult<T> {
     controls(o)?;
     let input = helpers::validate_rgb(frame, o, (8, 8)).map_err(|e| helpers::context(e, FAMILY))?;
-    if let helpers::RgbInput::LinearPlanar(p) = input {
-        let planes = p.planes();
-        let data = [0, 1, 2].map(|c| {
-            bytemuck::try_cast_slice::<u8, f32>(planes[c].data()).map_err(|_| {
-                whereat::at(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY))
-            })
-        });
-        let [r, g, b] = data;
-        let strides = [0, 1, 2].map(|c| planes[c].stride_bytes() / 4);
+    if let helpers::RgbInput::LinearPlanar(p) = input
+        && let [Some((r, sr)), Some((g, sg)), Some((b, sb))] =
+            [0, 1, 2].map(|c| p.planes()[c].as_strided())
+        && [sr, sg, sb].into_iter().all(|bytes| bytes % 4 == 0)
+        && let [Ok(r), Ok(g), Ok(b)] = [r, g, b].map(bytemuck::try_cast_slice::<u8, f32>)
+    {
         let view = Planes::new(
-            [r?, g?, b?],
+            [r, g, b],
             p.width() as usize,
             p.height() as usize,
-            strides,
+            [sr / 4, sg / 4, sb / 4],
         )
         .map_err(native)?;
         return f(JxlInput::jxlrgb(view));
@@ -166,6 +164,15 @@ impl Metric for MargarineMetric {
     }
     fn primary_map_key(&self) -> Option<&str> {
         Some("diffmap")
+    }
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SPECS
+    }
+    fn map_specs(&self) -> &[ScoreSpec] {
+        &MAP_SPECS
+    }
+    fn min_size(&self) -> Option<(u32, u32)> {
+        Some((8, 8))
     }
     fn evaluate(
         &mut self,
