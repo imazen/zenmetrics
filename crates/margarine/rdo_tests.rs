@@ -455,3 +455,19 @@ fn minimum_bottom_right_region_matches_independently_copied_parent_cache() {
         assert_eq!(actual.diffmap, expected.diffmap);
     }
 }
+
+#[test]
+fn ingress_srgb_u8_lut_matches_butteraugli_opsin_bit_exact() {
+    let mut rgb = Vec::with_capacity(256 * 3);
+    for v in 0..=255u8 {
+        rgb.extend_from_slice(&[v, v, v]);
+    }
+    let rows = ingress::EncodedRows::new(ingress::Samples::U8(&rgb), 256, 1, 256 * 3, 3).unwrap();
+    let linear = rows.linear_strip(0, 1);
+    for v in 0..=255u8 {
+        let expected = opsin::srgb_to_linear(v).to_bits();
+        for c in 0..3 {
+            assert_eq!(linear[usize::from(v) * 3 + c].to_bits(), expected);
+        }
+    }
+}

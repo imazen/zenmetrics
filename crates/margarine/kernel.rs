@@ -1,4 +1,5 @@
 // Shared metric kernels for the evaluation driver and Margarine command.
+#[cfg(feature = "image-io")]
 extern crate image as image_io;
 
 #[path = "box_blur.rs"]
@@ -187,7 +188,12 @@ use shared_psycho as psycho;
 #[path = "compact_psycho.rs"]
 mod psycho;
 
+#[cfg(not(feature = "teacher-butteraugli"))]
+mod params;
+#[cfg(feature = "teacher-butteraugli")]
 use butteraugli::{ButteraugliError, ButteraugliParams};
+#[cfg(not(feature = "teacher-butteraugli"))]
+use params::{ButteraugliError, ButteraugliParams};
 use std::error::Error;
 
 mod ingress;

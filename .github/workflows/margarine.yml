@@ -34,23 +34,25 @@ jobs:
         run: |
           python3 crates/margarine/verify_sources.py
           python3 -m unittest discover -s crates/margarine -p 'test_*.py'
-          cargo fmt --manifest-path crates/margarine/Cargo.toml -p margarine --check
-          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml --features planar --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml --features row-psycho --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml --features row-tiles,phase-rows --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml --features peak-stratified --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml --features native-gaussian --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml --features native-mask --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml --features full-malta --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml --features row-malta --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml --features wide-malta --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml --features simd-malta --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml --no-default-features --features rayon,avx512,simd-malta,row-malta --bin margarine -- -D warnings
-          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml --features simd-opsin --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml --features full-malta,coarse-gaussian --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml --features native-uhf --all-targets -- -D warnings
-          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml --no-default-features --features rayon,avx512,linear-steering --all-targets -- -D warnings
+          cargo fmt --manifest-path crates/margarine/Cargo.toml --all -- --check
+          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml -p margarine --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml -p margarine --features zenpsy,cli,avx512 --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features planar --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features row-psycho --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features row-tiles,phase-rows --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features peak-stratified --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features native-gaussian --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features native-mask --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features full-malta --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features row-malta --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features wide-malta --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features simd-malta --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml -p margarine --no-default-features --features rayon,avx512,cli --bin margarine -- -D warnings
+          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features simd-opsin --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features full-malta,coarse-gaussian --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features native-uhf --all-targets -- -D warnings
+          cargo clippy --locked --manifest-path crates/margarine/Cargo.toml -p margarine --no-default-features --features rayon,avx512,linear-steering --all-targets -- -D warnings
   test:
     name: Margarine (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -66,26 +68,28 @@ jobs:
           workspaces: crates/margarine
       - name: Run research and selected kernels
         run: |
-          cargo test --locked --manifest-path crates/margarine/Cargo.toml
-          cargo test --locked --manifest-path crates/margarine/Cargo.toml --features planar
-          cargo test --locked --manifest-path crates/margarine/Cargo.toml --features row-psycho
-          cargo test --locked --manifest-path crates/margarine/Cargo.toml --features row-tiles,phase-rows
-          cargo test --locked --manifest-path crates/margarine/Cargo.toml --features peak-stratified
-          cargo test --locked --manifest-path crates/margarine/Cargo.toml --features native-gaussian
-          cargo test --locked --manifest-path crates/margarine/Cargo.toml --features native-mask
-          cargo test --locked --manifest-path crates/margarine/Cargo.toml --features full-malta
-          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml --features full-malta
-          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml --features row-malta
-          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml --features wide-malta
-          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml --features simd-malta
-          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml --features simd-malta,wide-malta
-          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml --features simd-malta,row-malta
-          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml --no-default-features --features rayon,avx512,simd-malta,row-malta --bin margarine
-          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml --features simd-opsin,row-malta
-          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml --features full-malta,coarse-gaussian
-          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml --features simd-malta,coarse-gaussian
-          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml --features native-uhf
-          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml --no-default-features --features rayon,avx512,linear-steering
+          cargo test --locked --manifest-path crates/margarine/Cargo.toml -p margarine
+          cargo test --locked --manifest-path crates/margarine/Cargo.toml -p margarine --features zenpsy,cli
+          cargo test --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research
+          cargo test --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features planar
+          cargo test --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features row-psycho
+          cargo test --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features row-tiles,phase-rows
+          cargo test --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features peak-stratified
+          cargo test --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features native-gaussian
+          cargo test --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features native-mask
+          cargo test --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features full-malta
+          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml -p margarine-research --features full-malta
+          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml -p margarine-research --features row-malta
+          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml -p margarine-research --features wide-malta
+          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml -p margarine-research --features simd-malta
+          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml -p margarine-research --features simd-malta,wide-malta
+          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml -p margarine-research --features simd-malta,row-malta
+          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml -p margarine --no-default-features --features rayon,avx512,cli --bin margarine
+          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml -p margarine-research --features simd-opsin,row-malta
+          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml -p margarine-research --features full-malta,coarse-gaussian
+          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml -p margarine-research --features simd-malta,coarse-gaussian
+          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml -p margarine-research --features native-uhf
+          cargo test --locked --release --manifest-path crates/margarine/Cargo.toml -p margarine --no-default-features --features rayon,avx512,linear-steering
   cross:
     name: Margarine (${{ matrix.target }})
     runs-on: ubuntu-latest
@@ -107,9 +111,10 @@ jobs:
         run: cargo install cross --git https://github.com/cross-rs/cross
       - name: Run research and selected kernels under QEMU
         run: |
-          cross test --locked --manifest-path crates/margarine/Cargo.toml --target ${{ matrix.target }}
-          cross test --locked --manifest-path crates/margarine/Cargo.toml --features planar --target ${{ matrix.target }}
-          cross test --locked --manifest-path crates/margarine/Cargo.toml --features row-psycho --target ${{ matrix.target }}
-          cross test --locked --manifest-path crates/margarine/Cargo.toml --features row-tiles,phase-rows --target ${{ matrix.target }}
-          cross test --locked --release --manifest-path crates/margarine/Cargo.toml --no-default-features --features rayon,avx512,simd-malta,row-malta --bin margarine --target ${{ matrix.target }}
-          cross test --locked --release --manifest-path crates/margarine/Cargo.toml --no-default-features --features rayon,avx512,linear-steering --bin margarine-steer --target ${{ matrix.target }}
+          cross test --locked --manifest-path crates/margarine/Cargo.toml -p margarine --features zenpsy --target ${{ matrix.target }}
+          cross test --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --target ${{ matrix.target }}
+          cross test --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features planar --target ${{ matrix.target }}
+          cross test --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features row-psycho --target ${{ matrix.target }}
+          cross test --locked --manifest-path crates/margarine/Cargo.toml -p margarine-research --features row-tiles,phase-rows --target ${{ matrix.target }}
+          cross test --locked --release --manifest-path crates/margarine/Cargo.toml -p margarine --no-default-features --features rayon,avx512,cli --bin margarine --target ${{ matrix.target }}
+          cross test --locked --release --manifest-path crates/margarine/Cargo.toml -p margarine --no-default-features --features rayon,avx512,linear-steering --bin margarine-steer --target ${{ matrix.target }}

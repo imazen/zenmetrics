@@ -23,3 +23,30 @@ fn public_api_surface_docs_are_current() {
         ])
         .run();
 }
+
+#[test]
+fn margarine_public_api_surface_docs_are_current() {
+    zenutils_apidoc::ApiDoc::new()
+        .workspace_dir("../crates/margarine")
+        .out_dir("../../docs/public-api")
+        .crates(["margarine"])
+        .exclude_features(
+            "margarine",
+            [
+                "cli",
+                "linear-steering",
+                "image-io",
+                "simd-malta",
+                "row-malta",
+                "full-malta",
+                "row-tiles",
+                "row-psycho",
+                "stream-blur",
+                "planar",
+                "lattice",
+                "bounded",
+                "multirate",
+            ],
+        )
+        .run();
+}

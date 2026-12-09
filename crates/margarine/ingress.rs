@@ -1,8 +1,11 @@
 //! Shared encoded-sRGB ingress for the experiment, not a general CMS.
 //! Metadata policy is audited by the corpus runner. Preserve RGB16 samples;
 //! opaque alpha is accepted, non-opaque alpha requires an explicit background.
+#[cfg(feature = "image-io")]
 use image_io::{DynamicImage, ImageReader};
-use std::{error::Error, path::Path};
+use std::error::Error;
+#[cfg(feature = "image-io")]
+use std::path::Path;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -108,6 +111,7 @@ impl<'a> EncodedRows<'a> {
         }
     }
 
+    #[cfg(feature = "image-io")]
     pub(crate) fn from_image(image: &'a DynamicImage) -> Result<Self> {
         let (w, h) = (image.width() as usize, image.height() as usize);
         match image {
@@ -161,7 +165,7 @@ impl<'a> EncodedRows<'a> {
         dead_code,
         reason = "used by the resource harness; the scalar scorer shares this ingress module"
     )]
-    pub(crate) fn linear_rgb(&self) -> Vec<butteraugli::RGB<f32>> {
+    pub(crate) fn linear_rgb(&self) -> Vec<rgb::RGB<f32>> {
         let mut out = Vec::with_capacity(self.width * self.height);
         let linear16 = self.linear16_function();
         for y in 0..self.height {
@@ -170,23 +174,21 @@ impl<'a> EncodedRows<'a> {
                 Samples::U8(v) => {
                     let lut = linear8_table();
                     out.extend(v[range].chunks_exact(self.channels).map(|p| {
-                        butteraugli::RGB::new(
-                            lut[p[0] as usize],
-                            lut[p[1] as usize],
-                            lut[p[2] as usize],
-                        )
+                        rgb::RGB::new(lut[p[0] as usize], lut[p[1] as usize], lut[p[2] as usize])
                     }));
                 }
                 Samples::U16(v) => {
-                    out.extend(v[range].chunks_exact(self.channels).map(|p| {
-                        butteraugli::RGB::new(linear16(p[0]), linear16(p[1]), linear16(p[2]))
-                    }));
+                    out.extend(
+                        v[range]
+                            .chunks_exact(self.channels)
+                            .map(|p| rgb::RGB::new(linear16(p[0]), linear16(p[1]), linear16(p[2]))),
+                    );
                 }
                 #[cfg(feature = "linear-steering")]
                 Samples::Linear(v) => out.extend(
                     v[range]
                         .chunks_exact(self.channels)
-                        .map(|p| butteraugli::RGB::new(p[0], p[1], p[2])),
+                        .map(|p| rgb::RGB::new(p[0], p[1], p[2])),
                 ),
             }
         }
@@ -374,13 +376,23 @@ fn planar_row<T: Copy, const C: usize>(
     }
 }
 
+#[inline]
+fn srgb_to_linear_u8(v: u8) -> f32 {
+    let v = v as f32 / 255.0;
+    if v <= 0.04045 {
+        v / 12.92
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
 fn linear8_table() -> &'static [f32; 256] {
-    static LUT: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
-        std::array::from_fn(|v| butteraugli::opsin::srgb_to_linear(v as u8))
-    });
+    static LUT: std::sync::LazyLock<[f32; 256]> =
+        std::sync::LazyLock::new(|| std::array::from_fn(|v| srgb_to_linear_u8(v as u8)));
     &LUT
 }
 
+#[cfg(feature = "image-io")]
 pub(crate) fn decode(path: impl AsRef<Path>) -> Result<DynamicImage> {
     Ok(ImageReader::open(path)?.with_guessed_format()?.decode()?)
 }
@@ -406,11 +418,13 @@ fn linear16_cached(value: u16) -> f32 {
     LUT[usize::from(value)]
 }
 
+#[cfg(feature = "image-io")]
 pub(crate) fn convert(input: DynamicImage) -> Result<(Vec<f32>, usize, usize)> {
     let view = EncodedRows::from_image(&input)?;
     Ok((view.linear_strip(0, view.height), view.width, view.height))
 }
 
+#[cfg(feature = "image-io")]
 pub(crate) fn load(path: impl AsRef<Path>) -> Result<(Vec<f32>, usize, usize)> {
     convert(decode(path)?)
 }
@@ -418,6 +432,7 @@ pub(crate) fn load(path: impl AsRef<Path>) -> Result<(Vec<f32>, usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "image-io")]
     use image_io::{ImageBuffer, Rgb, Rgba};
 
     #[test]
@@ -488,6 +503,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "image-io")]
     #[test]
     fn bmp_ingress_preserves_bgr_channels_row_padding_and_orientation() {
         let mut bytes = vec![0u8; 70];
@@ -517,8 +533,7 @@ mod tests {
         let view = EncodedRows::from_image(&decoded).unwrap();
         assert_eq!(
             view.linear_strip(0, 2),
-            [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]
-                .map(butteraugli::opsin::srgb_to_linear)
+            [255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255].map(srgb_to_linear_u8)
         );
     }
 
@@ -528,7 +543,7 @@ mod tests {
         let rows = EncodedRows::new(Samples::U8(&data), 2, 2, 8, 3).unwrap();
         let expected: Vec<_> = [10, 20, 30, 1, 2, 3, 40, 50, 60, 4, 5, 6]
             .into_iter()
-            .map(butteraugli::opsin::srgb_to_linear)
+            .map(srgb_to_linear_u8)
             .collect();
         assert_eq!(rows.linear_strip(0, 2), expected);
         assert!(EncodedRows::new(Samples::U8(&data), usize::MAX, 2, 8, 3).is_err());
@@ -536,6 +551,7 @@ mod tests {
         assert!(EncodedRows::new(Samples::U8(&[1, 2, 3, 254]), 1, 1, 4, 4).is_err());
     }
 
+    #[cfg(feature = "image-io")]
     #[test]
     fn rgb16_retains_low_bits() {
         let image =
@@ -549,6 +565,7 @@ mod tests {
         assert!(pixels[5] > 0.0);
     }
 
+    #[cfg(feature = "image-io")]
     #[test]
     fn opaque_alpha_matches_rgb_and_transparency_fails() {
         let rgb = ImageBuffer::<Rgb<u8>, _>::from_raw(1, 1, vec![12, 128, 255]).unwrap();

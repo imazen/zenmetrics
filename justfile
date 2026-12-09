@@ -327,19 +327,21 @@ test-gmsd-mdsi-gate:
 # The unpublished Margarine research instruments; does not format sibling crates.
 margarine-check:
     python3 -m unittest discover -s crates/margarine -p 'test_*.py'
-    cargo fmt --manifest-path crates/margarine/Cargo.toml -p margarine --check
-    nice -n 19 cargo test --manifest-path crates/margarine/Cargo.toml -j 2
-    nice -n 19 cargo clippy --manifest-path crates/margarine/Cargo.toml --all-targets -j 2 -- -D warnings
+    cargo fmt --manifest-path crates/margarine/Cargo.toml --all -- --check
+    nice -n 19 cargo test --manifest-path crates/margarine/Cargo.toml -p margarine --features zenpsy,cli -j 2
+    nice -n 19 cargo test --manifest-path crates/margarine/Cargo.toml -p margarine-research -j 2
+    nice -n 19 cargo clippy --manifest-path crates/margarine/Cargo.toml -p margarine --features zenpsy,cli --all-targets -j 2 -- -D warnings
+    nice -n 19 cargo clippy --manifest-path crates/margarine/Cargo.toml -p margarine-research --all-targets -j 2 -- -D warnings
 
 # JXL-RDO library fork; caller supplies run-heavy and an isolated Cargo target.
 margarine-jxl-check:
-    cargo fmt --manifest-path crates/margarine/Cargo.toml --check
-    rustfmt --edition 2024 --config skip_children=true --check crates/margarine/lib.rs crates/margarine/rdo.rs crates/margarine/rdo_kernel.rs crates/margarine/rdo_image.rs crates/margarine/rdo_tests.rs crates/margarine/rdo_bench.rs crates/margarine/zenpsy.rs crates/margarine/zenpsy_tests.rs crates/margarine/ingress.rs crates/margarine/row_psycho.rs
-    cargo test --locked --manifest-path crates/margarine/Cargo.toml --no-default-features --features jxl-rdo,zenpsy
-    cargo clippy --locked --manifest-path crates/margarine/Cargo.toml --no-default-features --features jxl-rdo,zenpsy --all-targets -- -D warnings
+    cargo fmt --manifest-path crates/margarine/Cargo.toml --all -- --check
+    rustfmt --edition 2024 --config skip_children=true --check crates/margarine/params.rs crates/margarine/kernel.rs crates/margarine/lib.rs crates/margarine/rdo.rs crates/margarine/rdo_kernel.rs crates/margarine/rdo_image.rs crates/margarine/rdo_tests.rs crates/margarine/rdo_bench.rs crates/margarine/zenpsy.rs crates/margarine/zenpsy_tests.rs crates/margarine/ingress.rs crates/margarine/row_psycho.rs
+    cargo test --locked --manifest-path crates/margarine/Cargo.toml -p margarine --no-default-features --features jxl-rdo,zenpsy
+    cargo clippy --locked --manifest-path crates/margarine/Cargo.toml -p margarine --no-default-features --features jxl-rdo,zenpsy --all-targets -- -D warnings
 
 margarine-jxl-benchmark output:
-    cargo build --locked --release --manifest-path crates/margarine/Cargo.toml --no-default-features --features jxl-rdo-bench,zenpsy --bin margarine-jxl-bench
+    cargo build --locked --release --manifest-path crates/margarine/Cargo.toml -p margarine-research --no-default-features --features jxl-rdo-bench,zenpsy --bin margarine-jxl-bench
     "{{env_var_or_default("CARGO_TARGET_DIR", "crates/margarine/target")}}/release/margarine-jxl-bench" "{{output}}"
 
 # Caller may wrap this in run-heavy on Linux; use a fresh output directory.
@@ -356,22 +358,22 @@ margarine-resources crops output commit:
 
 # Broad-blur approximation; shared arithmetic and strided seam contracts.
 margarine-multirate-check:
-    cargo fmt --manifest-path crates/margarine/Cargo.toml -p margarine --check
-    nice -n 19 cargo test --manifest-path crates/margarine/Cargo.toml --features multirate -j 2
-    nice -n 19 cargo clippy --manifest-path crates/margarine/Cargo.toml --features multirate --all-targets -j 2 -- -D warnings
+    cargo fmt --manifest-path crates/margarine/Cargo.toml --all -- --check
+    nice -n 19 cargo test --manifest-path crates/margarine/Cargo.toml -p margarine-research --features multirate -j 2
+    nice -n 19 cargo clippy --manifest-path crates/margarine/Cargo.toml -p margarine-research --features multirate --all-targets -j 2 -- -D warnings
 
 margarine-compact-check:
-    cargo fmt --manifest-path crates/margarine/Cargo.toml -p margarine --check
-    nice -n 19 cargo test --manifest-path crates/margarine/Cargo.toml --features compact -j 2
-    nice -n 19 cargo clippy --manifest-path crates/margarine/Cargo.toml --features compact --all-targets -j 2 -- -D warnings
+    cargo fmt --manifest-path crates/margarine/Cargo.toml --all -- --check
+    nice -n 19 cargo test --manifest-path crates/margarine/Cargo.toml -p margarine-research --features compact -j 2
+    nice -n 19 cargo clippy --manifest-path crates/margarine/Cargo.toml -p margarine-research --features compact --all-targets -j 2 -- -D warnings
 
 # Wrap these recipes with run-heavy on Linux; one heavy command at a time.
 margarine-candidate-check features:
-    cargo fmt --manifest-path crates/margarine/Cargo.toml -p margarine --check
-    nice -n 19 cargo test --manifest-path crates/margarine/Cargo.toml --features "{{features}}" -j 2
-    nice -n 19 cargo test --release --manifest-path crates/margarine/Cargo.toml --features "{{features}}" -j 2
-    nice -n 19 cargo clippy --manifest-path crates/margarine/Cargo.toml --features "{{features}}" --all-targets -j 2 -- -D warnings
-    nice -n 19 cargo build --release --manifest-path crates/margarine/Cargo.toml --features "{{features}}" --bin margarine-box3 -j 2
+    cargo fmt --manifest-path crates/margarine/Cargo.toml --all -- --check
+    nice -n 19 cargo test --manifest-path crates/margarine/Cargo.toml -p margarine-research --features "{{features}}" -j 2
+    nice -n 19 cargo test --release --manifest-path crates/margarine/Cargo.toml -p margarine-research --features "{{features}}" -j 2
+    nice -n 19 cargo clippy --manifest-path crates/margarine/Cargo.toml -p margarine-research --features "{{features}}" --all-targets -j 2 -- -D warnings
+    nice -n 19 cargo build --release --manifest-path crates/margarine/Cargo.toml -p margarine-research --features "{{features}}" --bin margarine-box3 -j 2
 
 margarine-direct-eval pairs binaries output candidate teacher commit ingress="aic-rgb8":
     nice -n 19 python3 crates/margarine/score_manifest.py "{{pairs}}" "{{binaries}}" "{{output}}" --candidate "{{candidate}}" --teacher "{{teacher}}" --build-commit "{{commit}}" --ingress "{{ingress}}"
@@ -433,7 +435,7 @@ margarine-audited-eval pairs audit binaries output candidate commit teacher="":
 # The named command uses the frozen primary max candidate and streamed geometry.
 margarine-build:
     cargo fmt --manifest-path crates/margarine/Cargo.toml -p margarine --check
-    nice -n 19 cargo build --release --manifest-path crates/margarine/Cargo.toml --no-default-features --features rayon,avx512,simd-malta,row-malta --bin margarine -j 2
+    nice -n 19 cargo build --release --manifest-path crates/margarine/Cargo.toml --no-default-features --features rayon,avx512,cli --bin margarine -j 2
 
 margarine-cli-replay scored binary output commit:
     nice -n 19 python3 crates/margarine/cli_replay.py "{{scored}}" "{{binary}}" "{{output}}" --candidate simd-row-malta --build-commit "{{commit}}"

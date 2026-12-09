@@ -1,0 +1,104 @@
+# margarine public API — supported surface (default features)
+# (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
+# Encodings: crate-name prefix stripped; auto traits collapse to a
+# count + exceptions; trait impls collapse to one roster line per
+# type (method signatures live at the trait definition); blanket
+# impls omitted; re-export duplicates annotated `[also: path]`.
+# DO NOT EDIT BY HAND — commit regenerated changes with the code.
+#
+# files: margarine.txt 71 lines (supported surface) | margarine.features.txt 11 added (features: avx512,jxl-rdo,rayon,zenpsy) | margarine.internal.txt 7 lines (7 hidden + 0 excluded-feature)
+
+## summary
+#
+#   pub modules                                 1
+#   pub types (struct/enum/trait/alias)        14
+#   free functions                              1
+#   inherent methods                           16
+#   struct fields                              15
+#   enum variants                              11
+#   trait roster entries (type × trait)        38
+#   auto-trait-complete types                  11
+#   auto-trait exceptions                       1
+#
+# per-module pub lines:
+#   (root)                           58
+
+## items (58 lines)
+
+pub mod margarine
+pub enum MapRequest
+pub MapRequest::Diffmap
+pub MapRequest::None
+pub enum PulseError
+pub PulseError::Native(RdoError)
+pub PulseError::Stopped(enough::reason::StopReason)
+pub enum RdoError
+pub RdoError::DimensionMismatch
+pub RdoError::InvalidConfig(&'static str)
+pub RdoError::InvalidInput(&'static str)
+pub RdoError::InvalidRegion
+pub RdoError::Resource(alloc::collections::TryReserveError)
+pub enum XybMode
+pub XybMode::Exact
+pub XybMode::ExperimentalLocal
+pub struct JxlInput<'a>
+pub fn JxlInput<'a>::jxl_xyb(Planes<'a>, f32, f32, XybMode) -> RdoResult<Self>
+pub fn JxlInput<'a>::jxlrgb(Planes<'a>) -> Self
+pub fn JxlInput<'a>::size(&self) -> (usize, usize)
+pub struct MargarineRef
+pub fn MargarineRef::compare(&self, JxlInput<'_>, &mut MargarineScratch, MapRequest) -> RdoResult<RdoEvaluation>
+pub fn MargarineRef::compare_region(&self, Rect, JxlInput<'_>, &mut MargarineScratch, MapRequest) -> RdoResult<RdoEvaluation>
+pub fn MargarineRef::compare_with_pulse(&self, Rect, JxlInput<'_>, &mut MargarineScratch, MapRequest, &dyn how_far::pulse::Pulse) -> PulseResult<RdoEvaluation>
+pub fn MargarineRef::memory_bytes(&self) -> usize
+pub fn MargarineRef::memory_estimate(usize, usize, RdoConfig) -> core::option::Option<usize>
+pub fn MargarineRef::new(JxlInput<'_>, RdoConfig) -> RdoResult<Self>
+pub fn MargarineRef::new_with_pulse(JxlInput<'_>, RdoConfig, &dyn how_far::pulse::Pulse) -> PulseResult<Self>
+pub fn MargarineRef::size(&self) -> (usize, usize)
+pub fn MargarineRef::validate_region(&self, Rect) -> RdoResult<()>
+pub struct MargarineScratch
+pub fn MargarineScratch::release(&mut self)
+pub fn MargarineScratch::retained_bytes(&self) -> usize
+pub struct Norms
+pub Norms::max: f64
+pub Norms::p1: f64
+pub Norms::p2: f64
+pub Norms::p3: f64
+pub Norms::p6: f64
+pub struct Planes<'a>
+pub fn Planes<'a>::new([&'a [f32]; 3], usize, usize, [usize; 3]) -> RdoResult<Self>
+pub fn Planes<'a>::size(&self) -> (usize, usize)
+pub struct RdoConfig
+pub RdoConfig::intensity_target: f32
+pub RdoConfig::single_resolution: bool
+pub struct RdoEvaluation
+pub RdoEvaluation::diffmap: core::option::Option<alloc::vec::Vec<f32>>
+pub RdoEvaluation::height: usize
+pub RdoEvaluation::norms: Norms
+pub RdoEvaluation::width: usize
+pub struct Rect
+pub Rect::height: usize
+pub Rect::width: usize
+pub Rect::x: usize
+pub Rect::y: usize
+pub fn compare_jxl(JxlInput<'_>, JxlInput<'_>, RdoConfig, MapRequest) -> RdoResult<RdoEvaluation>
+pub type PulseResult<T> = core::result::Result<T, PulseError>
+pub type RdoResult<T> = core::result::Result<T, RdoError>
+
+## trait impls (11 types)
+
+JxlInput<'a>: Clone, Copy
+MapRequest: Clone, Copy, Debug, Eq, PartialEq
+MargarineScratch: Default
+Norms: Clone, Copy, Debug, Default, PartialEq
+Planes<'a>: Clone, Copy
+PulseError: Debug, Display, Error, From<RdoError>, From<enough::reason::StopReason>, enough::reason::AsStopReason
+RdoConfig: Clone, Copy, Debug, Default
+RdoError: Debug, Display, Error, From<alloc::collections::TryReserveError>
+RdoEvaluation: Debug
+Rect: Clone, Copy, Debug
+XybMode: Clone, Copy, Debug, Eq, PartialEq
+
+## auto traits
+
+11 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+MargarineScratch: !Freeze

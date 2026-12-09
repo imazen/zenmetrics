@@ -1,107 +1,99 @@
 [package]
 name = "margarine"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
-publish = false
+rust-version = "1.93.0"
+description = "Fast row-streamed Butteraugli-lineage perceptual image quality metric with JXL-RDO planar/XYB ingress"
 license = "BSD-3-Clause"
+repository = "https://github.com/imazen/zenmetrics"
+homepage = "https://github.com/imazen/zenmetrics/tree/master/crates/margarine"
+documentation = "https://docs.rs/margarine"
+readme = "README.md"
+keywords = ["image", "quality", "butteraugli", "perceptual", "jxl"]
+categories = ["multimedia::images", "algorithms"]
+include = [
+    "/Cargo.toml",
+    "/LICENSE",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/lib.rs",
+    "/kernel.rs",
+    "/params.rs",
+    "/margarine.rs",
+    "/steer.rs",
+    "/ingress.rs",
+    "/rdo.rs",
+    "/rdo_image.rs",
+    "/rdo_kernel.rs",
+    "/rdo_tests.rs",
+    "/zenpsy.rs",
+    "/zenpsy_tests.rs",
+    "/row_psycho.rs",
+    "/full_malta.rs",
+    "/box_blur.rs",
+    "/multirate_blur.rs",
+    "/strips.rs",
+    "/stream_blur.rs",
+    "/bounded_diff.rs",
+    "/malta_bank.rs",
+    "/sparse_malta.rs",
+    "/vendor/butteraugli/**",
+]
+
+[package.metadata.docs.rs]
+features = ["zenpsy"]
 
 [lib]
 path = "lib.rs"
 
 [workspace]
+members = [".", "research"]
+default-members = ["."]
 
 [features]
-jxl-rdo-bench = ["jxl-rdo", "dep:zenbench"]
+default = ["jxl-rdo", "rayon"]
 jxl-rdo = ["simd-malta", "row-malta", "dep:how-far"]
 zenpsy = ["jxl-rdo", "dep:zenpsy-api", "dep:bytemuck"]
-default = ["rayon", "avx512", "research"]
-research = ["dep:zenstats", "dep:zensim", "dep:zenbench"]
+cli = ["image-io", "simd-malta", "row-malta"]
+linear-steering = ["image-io", "row-malta", "simd-malta"]
+image-io = ["dep:image"]
 rayon = ["dep:rayon"]
-avx512 = ["archmage/avx512", "magetypes/avx512"]
+avx512 = []
 multirate = []
 bounded = ["multirate"]
 lattice = ["bounded"]
 planar = ["lattice"]
 stream-blur = ["planar"]
-coarse-gaussian = ["stream-blur"]
 row-psycho = ["stream-blur"]
 row-tiles = ["row-psycho"]
-phase-rows = ["row-psycho"]
-native-gaussian = ["row-tiles", "phase-rows"]
-native-mask = ["row-tiles", "phase-rows"]
 full-malta = ["row-tiles"]
 row-malta = ["full-malta"]
-native-uhf = ["row-malta", "simd-malta"]
-linear-steering = ["row-malta", "simd-malta"]
-wide-malta = ["full-malta"]
 simd-malta = ["full-malta"]
-simd-opsin = ["simd-malta"]
-planar-tiles = ["planar", "tiles"]
-tiles = ["lattice"]
-compact = ["multirate"]
-compact4 = ["compact"]
-reuse = ["compact"]
-sparse = ["reuse"]
-pooled = ["reuse"]
-perceptual = ["reuse"]
-physical = ["perceptual"]
-refined = ["pooled"]
-refined1 = ["refined"]
-refined2 = ["refined"]
-stratified = ["refined2"]
-anchored-pool = ["stratified"]
-peak-stratified = ["stratified"]
-reference-regions = ["refined2"]
-stable-peak = ["reference-regions"]
 
 [dependencies]
-how-far = { version = "0.1.0", default-features = false, optional = true }
-bytemuck = { version = "1.21", optional = true }
-zenpsy-api = { optional = true, version = "0.1.0", default-features = false, features = ["implementer-helpers"] }
-butteraugli = { git = "https://github.com/imazen/butteraugli", rev = "13c49cbcab6e2b2bb65f60e3cb28344463bacbf7", features = ["internals"] }
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp"] }
-zenstats = { optional = true, git = "https://github.com/imazen/zenmetrics", rev = "0e44a266addae8aecfb02297214a8c491cce4967", default-features = false }
-archmage = "0.9.33"
-magetypes = "0.9.33"
+archmage = { version = "0.9.33", features = ["avx512"] }
+magetypes = { version = "0.9.33", features = ["avx512"] }
 imgref = "1.12.3"
 rgb = "0.8.53"
 enough = "0.4.5"
+how-far = { version = "0.1.0", default-features = false, optional = true }
+bytemuck = { version = "1.25.2", default-features = false, optional = true }
+zenpsy-api = { version = "0.1.0", default-features = false, features = ["implementer-helpers"], optional = true }
 rayon = { version = "1.12.0", optional = true }
-zensim = { optional = true, git = "https://github.com/imazen/zensimx", rev = "ad18b444c27b1eb91731a18a09c272c85fc594da", default-features = false, features = ["avx512", "threads", "training", "custom-profiles"] }
-zenbench = { optional = true, git = "https://github.com/imazen/zenbench", rev = "1bf8a6509fce2ff4baddf1e2252639acd78d576c", default-features = false }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp"], optional = true }
 
 [dev-dependencies]
 zenpsy-testkit = "0.1.0"
 
 [lints.rust]
-unexpected_cfgs = { level = "allow", check-cfg = ['cfg(feature, values("avx512"))'] }
-
-[[bin]]
-name = "margarine-score"
-path = "score.rs"
-required-features = ["research"]
-
-[[bin]]
-name = "margarine-eval"
-path = "eval.rs"
-required-features = ["research"]
-
-[[bin]]
-name = "margarine-box3"
-path = "box3.rs"
-required-features = ["research"]
+unexpected_cfgs = { level = "allow" }
 
 [[bin]]
 name = "margarine"
 path = "margarine.rs"
-required-features = ["simd-malta", "row-malta"]
+required-features = ["cli"]
 
 [[bin]]
 name = "margarine-steer"
 path = "steer.rs"
 required-features = ["linear-steering"]
-
-[[bin]]
-name = "margarine-jxl-bench"
-path = "rdo_bench.rs"
-required-features = ["jxl-rdo-bench"]

@@ -1,10 +1,10 @@
 //! Pull frequency rows through bounded caches, retaining overlap across scoring
 //! strips. Shared Gaussian coefficients, nonlinearities and Malta scoring remain
 //! the contract; this is an experimental execution schedule.
+use crate::ButteraugliParams;
 #[cfg(any(not(feature = "simd-opsin"), test))]
 use crate::opsin;
 use crate::{blur, consts::*, diff, image, ingress, psycho, stream_blur, strips};
-use butteraugli::ButteraugliParams;
 use std::error::Error;
 
 type Row = Vec<f32>;
