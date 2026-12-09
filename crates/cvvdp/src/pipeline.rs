@@ -35,8 +35,8 @@ use crate::kernels::csf::{
     precompute_logs_row,
 };
 use crate::kernels::masking::{CH_GAIN, D_MAX, MASK_C, MASK_P, MASK_Q, PU_PADSIZE, XCM_3X3};
+use crate::math::safe_pow_with_offset_into;
 use crate::simd_pyramid::gaussian_blur_sigma3_simd;
-use zenmetrics_math::safe_pow_with_offset_into;
 
 use crate::masking::mult_mutual_band_into;
 
@@ -91,7 +91,7 @@ fn apply_csf_pairs(
     t_out: [&mut [f32]; 3],
     band_mul: f32,
 ) {
-    zenmetrics_math::gather_lerp_exp3_apply_into(
+    crate::math::gather_lerp_exp3_apply_into(
         log_l,
         rows.map(|r| &r[..]),
         CSF_L_BKG_AXIS_MIN,
@@ -122,7 +122,7 @@ fn apply_csf_diffs(
         assert_eq!(o.len(), log_l.len());
         for start in (0..log_l.len()).step_by(TILE) {
             let end = (start + TILE).min(log_l.len());
-            zenmetrics_math::gather_lerp_exp_into(
+            crate::math::gather_lerp_exp_into(
                 &log_l[start..end],
                 row,
                 CSF_L_BKG_AXIS_MIN,
@@ -212,6 +212,12 @@ pub struct Cvvdp {
 }
 
 impl Cvvdp {
+    /// Display geometry `ppd` was derived from.
+    #[inline]
+    pub fn geometry(&self) -> DisplayGeometry {
+        self.geometry
+    }
+
     /// Create a new scorer for `width × height` images using the
     /// given parameter bundle. PPD is derived from the parameter
     /// bundle's display geometry (defaults to `STANDARD_4K`).
@@ -428,10 +434,9 @@ impl Cvvdp {
     }
 
     /// One-shot score returning the diffmap as an owned
-    /// [`crate::diffmap::CvvdpDiffmap`] (a
-    /// [`zenmetrics_abstractions::Evaluation`]). Prefer this over
-    /// [`Self::score_with_diffmap`] when the caller wants the
-    /// polymorphic map type.
+    /// [`crate::diffmap::CvvdpDiffmap`]. Prefer this over
+    /// [`Self::score_with_diffmap`] when the caller wants the owned diffmap
+    /// wrapper with dimensions and JOD bundled together.
     pub fn score_and_diffmap(
         &mut self,
         ref_srgb: &[u8],
@@ -439,7 +444,13 @@ impl Cvvdp {
     ) -> Result<(f32, crate::diffmap::CvvdpDiffmap)> {
         let mut map = Vec::new();
         let jod = self.score_with_diffmap(ref_srgb, dist_srgb, &mut map)?;
-        Ok((jod, self.za_diffmap(map, jod)))
+        let dm = crate::diffmap::CvvdpDiffmap {
+            map,
+            width: self.width as u32,
+            height: self.height as u32,
+            jod,
+        };
+        Ok((jod, dm))
     }
 
     /// One-shot score: display-encoded u16 REF + DIST (interleaved
@@ -4305,7 +4316,7 @@ mod csf_simd_tests {
                         .map(|i| -3.0 + (i % 103) as f32 * 8.0 / 102.0)
                         .collect();
                     let mut out = vec![0.0; n];
-                    zenmetrics_math::gather_lerp_exp_into(
+                    crate::math::gather_lerp_exp_into(
                         &xs,
                         &row,
                         CSF_L_BKG_AXIS_MIN,
@@ -4328,402 +4339,5 @@ mod csf_simd_tests {
             }
         }
         eprintln!("CSF max_relative={max_relative:e}");
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Generic Metric surface.
-// ---------------------------------------------------------------------------
-
-use zenmetrics_abstractions as za;
-
-impl Error {
-    fn kind(&self) -> za::ErrorKind {
-        match self {
-            Error::DimensionMismatch { .. } | Error::PlaneShapeMismatch { .. } => {
-                za::ErrorKind::DimensionMismatch
-            }
-            Error::NoWarmReference => za::ErrorKind::Internal,
-            Error::InvalidImageSize { .. } | Error::TooShortForFilter { .. } | Error::NoFrames => {
-                za::ErrorKind::TooSmall
-            }
-            Error::InvalidFps => za::ErrorKind::InvalidConfig,
-            Error::MixedSampleTypes | Error::UnsupportedPixelFormat => {
-                za::ErrorKind::UnsupportedInput
-            }
-        }
-    }
-}
-
-/// Output revision of [`Cvvdp`] on the generic surface.
-const SCORE_REVISION: u32 = 1;
-
-impl Cvvdp {
-    /// Re-plan for a `w × h` input when it differs from the configured
-    /// size, keeping params, geometry and strip mode.
-    fn za_fit(&mut self, w: usize, h: usize) -> za::MetricResult<()> {
-        use za::ResultMetricExt as _;
-        if (self.width, self.height) == (w, h) {
-            return Ok(());
-        }
-        let (w, h) = (w as u32, h as u32);
-        let next = match self.strip_scratch_h_body {
-            Some(h_body) => Cvvdp::new_strip(w, h, self.params, h_body),
-            None => Cvvdp::with_geometry(w, h, self.params, self.geometry),
-        };
-        *self = next.metric_err_with("cvvdp", Error::kind)?;
-        Ok(())
-    }
-
-    fn za_diffmap(&self, map: Vec<f32>, jod: f32) -> crate::diffmap::CvvdpDiffmap {
-        crate::diffmap::CvvdpDiffmap {
-            map,
-            width: self.width as u32,
-            height: self.height as u32,
-            jod,
-        }
-    }
-}
-
-/// `Cvvdp` implements the generic surface on packed `RGB8_SRGB` (strided
-/// input is repacked), re-planning when the input size differs. Map: the
-/// masked-error diffmap. [`za::Metric::warm_reference`] caches the
-/// reference DKL planes and Weber pyramid ([`Cvvdp::warm_reference`]).
-impl za::Metric for Cvvdp {
-    /// Every knob that reaches the arithmetic: the display model, the
-    /// geometry behind `ppd`, and the perf mode. The `csf`/`masking`/
-    /// `pooling`/`jod` parameter bundles are unread scaffolding (see
-    /// [`CvvdpParams`]) and are not recorded. Strip mode is bit-identical
-    /// to full-frame and is not identity either.
-    fn id(&self) -> za::MetricId {
-        let d = &self.params.display;
-        let g = &self.geometry;
-        za::MetricId::new("cvvdp", za::implementation!(SCORE_REVISION))
-            .with_reference(alloc::format!(
-                "pycvvdp {}",
-                crate::PYCVVDP_REFERENCE_VERSION
-            ))
-            .with_config("y_peak", d.y_peak)
-            .with_config("y_black", d.y_black)
-            .with_config("y_refl", d.y_refl)
-            .with_config("eotf", alloc::format!("{:?}", d.eotf))
-            .with_config("primaries", alloc::format!("{:?}", d.primaries))
-            .with_config("e_ambient_lux", d.e_ambient_lux)
-            .with_config("k_refl", d.k_refl)
-            .with_config(
-                "geometry",
-                alloc::format!(
-                    "{}x{}@{}m/{}in",
-                    g.resolution_w,
-                    g.resolution_h,
-                    g.distance_m,
-                    g.diagonal_inches
-                ),
-            )
-            .with_config("ppd", self.ppd)
-            .with_config("perf_mode", alloc::format!("{:?}", self.params.perf_mode))
-    }
-
-    fn outputs(&self) -> alloc::borrow::Cow<'static, [za::ScoreSpec]> {
-        const OUTPUTS: &[za::ScoreSpec] = &[za::ScoreSpec::new("jod", za::ScoreKind::Jod)];
-        alloc::borrow::Cow::Borrowed(OUTPUTS)
-    }
-
-    fn accepts(&self, format: &za::InputFormat) -> bool {
-        za::is_rgb8_srgb(format)
-    }
-
-    fn viewing_conditions(&self) -> Option<za::ViewingConditions> {
-        Some(za::ViewingConditions::new(
-            self.ppd,
-            Some(self.params.display.y_peak),
-        ))
-    }
-
-    fn evaluate(
-        &mut self,
-        r: za::Image<'_>,
-        d: za::Image<'_>,
-        opts: za::EvalOpts<'_>,
-    ) -> za::MetricResult<alloc::boxed::Box<dyn za::Evaluation>> {
-        use za::ResultMetricExt as _;
-        opts.checkpoint()?;
-        let (r, d) = za::rgb8_pair(&r, &d)?;
-        self.za_fit(r.width, r.height)?;
-        let (rp, dp) = (za::contiguous_rgb8(&r), za::contiguous_rgb8(&d));
-        if let Some(req) = opts.map {
-            let (_, dm) = self
-                .score_and_diffmap(&rp, &dp)
-                .metric_err_with("cvvdp", Error::kind)?;
-            return za::apply_map_request(alloc::boxed::Box::new(dm), req);
-        }
-        let jod = self.score(&rp, &dp).metric_err_with("cvvdp", Error::kind)?;
-        Ok(alloc::boxed::Box::new(za::ScalarEval::single(
-            "jod",
-            f64::from(jod),
-        )))
-    }
-
-    fn warm_reference<'m>(
-        &'m mut self,
-        r: za::Image<'_>,
-        opts: za::EvalOpts<'_>,
-    ) -> za::MetricResult<alloc::boxed::Box<dyn za::WarmReference + 'm>> {
-        use za::ResultMetricExt as _;
-        opts.checkpoint()?;
-        let r = za::rgb8_view(&r)?;
-        self.za_fit(r.width, r.height)?;
-        self.warm_reference(&za::contiguous_rgb8(&r))
-            .metric_err_with("cvvdp", Error::kind)?;
-        Ok(alloc::boxed::Box::new(CvvdpWarm { metric: self }))
-    }
-
-    /// cvvdp's video path pools the whole clip into one JOD.
-    fn temporal(&self) -> za::Temporal {
-        za::Temporal::Pooled
-    }
-
-    /// A [`crate::VideoScorer`] session with this instance's display model
-    /// and geometry. Requires `info.frame_rate`; the pooled result's
-    /// extras record the rate and frame count, since they change the JOD
-    /// but are not part of [`za::Metric::id`]. A one-frame clip scores as
-    /// the still image (bit-identical to [`za::Metric::evaluate`]).
-    fn sequence<'m>(
-        &'m mut self,
-        info: za::SequenceInfo,
-    ) -> za::MetricResult<alloc::boxed::Box<dyn za::Sequence + 'm>> {
-        let Some(rate) = info.frame_rate.filter(|r| r.num > 0 && r.den > 0) else {
-            return za::fail(
-                za::MetricError::new(za::ErrorKind::InvalidConfig)
-                    .with_metric("cvvdp")
-                    .with_message("cvvdp video needs a positive SequenceInfo::frame_rate"),
-            );
-        };
-        Ok(alloc::boxed::Box::new(CvvdpVideo {
-            params: self.params,
-            geometry: self.geometry,
-            rate,
-            scorer: None,
-            size: None,
-            pushed: 0,
-            failed: false,
-        }))
-    }
-}
-
-/// A cvvdp video session over [`crate::VideoScorer`].
-struct CvvdpVideo {
-    params: CvvdpParams,
-    geometry: DisplayGeometry,
-    rate: za::FrameRate,
-    scorer: Option<crate::VideoScorer>,
-    size: Option<(usize, usize)>,
-    pushed: u64,
-    failed: bool,
-}
-
-impl CvvdpVideo {
-    fn push_inner(
-        &mut self,
-        r: za::Image<'_>,
-        d: za::Image<'_>,
-        opts: za::EvalOpts<'_>,
-    ) -> za::MetricResult<()> {
-        use za::ResultMetricExt as _;
-        opts.checkpoint()?;
-        opts.refuse_map("cvvdp")?;
-        let (r, d) = za::rgb8_pair(&r, &d)?;
-        match self.size {
-            Some(s) if s != (r.width, r.height) => {
-                return za::fail(
-                    za::MetricError::new(za::ErrorKind::DimensionMismatch)
-                        .with_metric("cvvdp")
-                        .with_message(alloc::format!(
-                            "frame {} is {}x{}, the clip started {}x{}",
-                            self.pushed,
-                            r.width,
-                            r.height,
-                            s.0,
-                            s.1
-                        )),
-                );
-            }
-            Some(_) => {}
-            None => {
-                let fps = (f64::from(self.rate.num) / f64::from(self.rate.den)) as f32;
-                self.scorer = Some(
-                    crate::VideoScorer::new(
-                        r.width as u32,
-                        r.height as u32,
-                        fps,
-                        self.params,
-                        self.geometry,
-                    )
-                    .metric_err_with("cvvdp", Error::kind)?,
-                );
-                self.size = Some((r.width, r.height));
-            }
-        }
-        let Some(scorer) = self.scorer.as_mut() else {
-            return za::fail(za::MetricError::new(za::ErrorKind::Internal).with_metric("cvvdp"));
-        };
-        scorer
-            .push_frame(&za::contiguous_rgb8(&r), &za::contiguous_rgb8(&d))
-            .metric_err_with("cvvdp", Error::kind)?;
-        self.pushed += 1;
-        Ok(())
-    }
-}
-
-impl za::Sequence for CvvdpVideo {
-    fn push(
-        &mut self,
-        r: za::Image<'_>,
-        d: za::Image<'_>,
-        opts: za::EvalOpts<'_>,
-    ) -> za::MetricResult<Vec<za::FrameEvaluation>> {
-        if self.failed {
-            return za::fail(
-                za::MetricError::new(za::ErrorKind::SequenceOrder)
-                    .with_metric("cvvdp")
-                    .with_message("push after a failed push"),
-            );
-        }
-        let out = self.push_inner(r, d, opts);
-        self.failed = out.is_err();
-        out.map(|()| Vec::new())
-    }
-
-    fn finish(
-        mut self: alloc::boxed::Box<Self>,
-        opts: za::EvalOpts<'_>,
-    ) -> za::MetricResult<za::SequenceSummary> {
-        use za::ResultMetricExt as _;
-        opts.checkpoint()?;
-        let scorer = match (self.failed, self.scorer.take()) {
-            (false, Some(s)) => s,
-            _ => {
-                return za::fail(
-                    za::MetricError::new(za::ErrorKind::SequenceOrder)
-                        .with_metric("cvvdp")
-                        .with_message("finish after a failed push or with no frames"),
-                );
-            }
-        };
-        let jod = scorer.finish().metric_err_with("cvvdp", Error::kind)?;
-        let pooled = CvvdpVideoResult {
-            jod,
-            rate: self.rate,
-            frames: self.pushed,
-        };
-        Ok(za::SequenceSummary::new(
-            Vec::new(),
-            Some(alloc::boxed::Box::new(pooled)),
-            self.pushed,
-        ))
-    }
-
-    fn frames_pushed(&self) -> u64 {
-        self.pushed
-    }
-}
-
-/// The pooled result of a cvvdp video sequence.
-#[derive(Debug, Clone, Copy)]
-struct CvvdpVideoResult {
-    jod: f32,
-    rate: za::FrameRate,
-    frames: u64,
-}
-
-impl za::Evaluation for CvvdpVideoResult {
-    fn score(&self) -> f64 {
-        f64::from(self.jod)
-    }
-
-    fn scores(&self) -> za::Scores<'_> {
-        alloc::boxed::Box::new(core::iter::once((
-            alloc::borrow::Cow::Borrowed("jod"),
-            f64::from(self.jod),
-        )))
-    }
-
-    fn extras(&self) -> za::Extras<'_> {
-        alloc::boxed::Box::new(
-            [
-                (
-                    alloc::borrow::Cow::Borrowed("frame_rate"),
-                    alloc::borrow::Cow::Owned(alloc::format!(
-                        "{}/{}",
-                        self.rate.num,
-                        self.rate.den
-                    )),
-                ),
-                (
-                    alloc::borrow::Cow::Borrowed("frames"),
-                    alloc::borrow::Cow::Owned(alloc::format!("{}", self.frames)),
-                ),
-            ]
-            .into_iter(),
-        )
-    }
-
-    fn as_any(&self) -> &dyn core::any::Any {
-        self
-    }
-}
-
-/// A warmed [`Cvvdp`]: candidates reuse the reference DKL planes and
-/// Weber pyramid.
-struct CvvdpWarm<'m> {
-    metric: &'m mut Cvvdp,
-}
-
-impl za::WarmReference for CvvdpWarm<'_> {
-    fn evaluate(
-        &mut self,
-        d: za::Image<'_>,
-        opts: za::EvalOpts<'_>,
-    ) -> za::MetricResult<alloc::boxed::Box<dyn za::Evaluation>> {
-        use za::ResultMetricExt as _;
-        opts.checkpoint()?;
-        let d = za::rgb8_view(&d)?;
-        if (d.width, d.height) != (self.metric.width, self.metric.height) {
-            return za::fail(
-                za::MetricError::new(za::ErrorKind::DimensionMismatch)
-                    .with_metric("cvvdp")
-                    .with_message(alloc::format!(
-                        "warm reference {}x{}, candidate {}x{}",
-                        self.metric.width,
-                        self.metric.height,
-                        d.width,
-                        d.height
-                    )),
-            );
-        }
-        let dp = za::contiguous_rgb8(&d);
-        if let Some(req) = opts.map {
-            let mut map = Vec::new();
-            let jod = self
-                .metric
-                .score_with_warm_ref_diffmap(&dp, &mut map)
-                .metric_err_with("cvvdp", Error::kind)?;
-            return za::apply_map_request(
-                alloc::boxed::Box::new(self.metric.za_diffmap(map, jod)),
-                req,
-            );
-        }
-        let jod = self
-            .metric
-            .score_with_warm_ref(&dp)
-            .metric_err_with("cvvdp", Error::kind)?;
-        Ok(alloc::boxed::Box::new(za::ScalarEval::single(
-            "jod",
-            f64::from(jod),
-        )))
-    }
-
-    fn reuses_reference_work(&self) -> bool {
-        true
     }
 }

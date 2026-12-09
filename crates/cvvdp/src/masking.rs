@@ -10,7 +10,7 @@
 //!   `Vec<f32>` buffers.
 //! - Emits `d_a / d_rg / d_vy` into caller-owned `&mut Vec<f32>`.
 //! - The per-pixel `safe_pow` calls are vectorized via
-//!   [`zenmetrics_math::safe_pow_with_offset_into`] (archmage SIMD).
+//!   [`crate::math::safe_pow_with_offset_into`] (archmage SIMD).
 //!   Inputs are pre-offset by `SAFE_EPS > 0` so the unchecked
 //!   `pow_midp_unchecked` path is sound. The loop-invariant
 //!   `SAFE_EPS.powf(*)` constants are still hoisted once per band.
@@ -21,11 +21,11 @@ use crate::kernels::masking::{
     D_MAX, MASK_C, MASK_P, MASK_Q, MASK_Q_4, PU_PADSIZE, XCM_3X3, XCM_4X4,
 };
 
-use crate::simd_pyramid::gaussian_blur_sigma3_minabs_scaled;
-use zenmetrics_math::{
+use crate::math::{
     safe_pow_with_offset_into, vabs_diff_pow_into, vmin_abs_into,
     vxcm_pool_clamp_4ch_sqsum_partial, xcm4_finish,
 };
+use crate::simd_pyramid::gaussian_blur_sigma3_minabs_scaled;
 
 const SAFE_EPS: f32 = 1e-5;
 
@@ -203,7 +203,7 @@ pub(crate) fn mult_mutual_band_into(
         &mut d_vy[..n],
         |base, oa, org, ovy| {
             let len = oa.len();
-            zenmetrics_math::mask_fold_pool_into(
+            crate::math::mask_fold_pool_into(
                 [oa, org, ovy],
                 [
                     &ta[base..base + len],

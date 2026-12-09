@@ -1401,14 +1401,14 @@ fn expand_fused_inner(
                     let ra = (y0 + y_l) * out_w;
                     let rb = (y0 + y_l + 1) * out_w;
                     h_expand(re, &mut orow[..out_w]);
-                    zenmetrics_math::vweber_band_nolog_into(
+                    crate::math::vweber_band_nolog_into(
                         &mut dst[y_l * out_w..(y_l + 1) * out_w],
                         &fine[ra..ra + out_w],
                         &orow[..out_w],
                         &lexp[ra..ra + out_w],
                     );
                     h_expand(ro, &mut orow[..out_w]);
-                    zenmetrics_math::vweber_band_nolog_into(
+                    crate::math::vweber_band_nolog_into(
                         &mut dst[(y_l + 1) * out_w..(y_l + 2) * out_w],
                         &fine[rb..rb + out_w],
                         &orow[..out_w],
@@ -1448,7 +1448,7 @@ fn expand_fused_inner(
                 if let Some((fine, lexp)) = weber {
                     let ra = (y0 + y_l) * out_w;
                     h_expand(re, &mut orow[..out_w]);
-                    zenmetrics_math::vweber_band_nolog_into(
+                    crate::math::vweber_band_nolog_into(
                         &mut dst[y_l * out_w..(y_l + 1) * out_w],
                         &fine[ra..ra + out_w],
                         &orow[..out_w],
@@ -1607,14 +1607,14 @@ fn expand_fused_inner(
                     let ra = (y0 + y_l) * out_w;
                     let rb = (y0 + y_l + 1) * out_w;
                     h_expand(re, &mut orow[..out_w]);
-                    zenmetrics_math::vweber_band_nolog_into(
+                    crate::math::vweber_band_nolog_into(
                         &mut dst[y_l * out_w..(y_l + 1) * out_w],
                         &fine[ra..ra + out_w],
                         &orow[..out_w],
                         &lexp[ra..ra + out_w],
                     );
                     h_expand(ro, &mut orow[..out_w]);
-                    zenmetrics_math::vweber_band_nolog_into(
+                    crate::math::vweber_band_nolog_into(
                         &mut dst[(y_l + 1) * out_w..(y_l + 2) * out_w],
                         &fine[rb..rb + out_w],
                         &orow[..out_w],
@@ -1651,7 +1651,7 @@ fn expand_fused_inner(
                 if let Some((fine, lexp)) = weber {
                     let ra = (y0 + y_l) * out_w;
                     h_expand(re, &mut orow[..out_w]);
-                    zenmetrics_math::vweber_band_nolog_into(
+                    crate::math::vweber_band_nolog_into(
                         &mut dst[y_l * out_w..(y_l + 1) * out_w],
                         &fine[ra..ra + out_w],
                         &orow[..out_w],
@@ -2673,7 +2673,7 @@ pub(crate) fn pu_blur_fused_scaled(
 
 /// [`pu_blur_fused_scaled`] variant whose h-pass reads
 /// `min(|src_a[i]|, |src_b[i]|)` (identical op order to
-/// `zenmetrics_math::vmin_abs_into`) instead of a materialized
+/// `crate::math::vmin_abs_into`) instead of a materialized
 /// plane — the mutual-masking path's `m_mm` intermediate is never
 /// written or read back. Bit-identical to `vmin_abs_into` +
 /// `pu_blur_horizontal_pass` + `pu_blur_vertical_pass_scaled`.
@@ -3113,7 +3113,7 @@ mod tests {
             let mut rowbuf: Vec<f32> = Vec::new();
             expand_fused_pass(&src, sw, sh, ow, oh, &mut rowbuf, &mut e);
             let mut want = alloc::vec![0.0_f32; ow * oh];
-            zenmetrics_math::vweber_band_nolog_into(&mut want, &fine, &e, &exp_l);
+            crate::math::vweber_band_nolog_into(&mut want, &fine, &e, &exp_l);
             let mut rowbuf2: Vec<f32> = Vec::new();
             let mut got = alloc::vec![0.0_f32; ow * oh];
             expand_fused_weber_pass(&src, sw, sh, ow, oh, &fine, &exp_l, &mut rowbuf2, &mut got);
