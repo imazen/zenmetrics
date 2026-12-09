@@ -8,6 +8,7 @@ pub use zenpsy_api;
 use crate::display::DisplayPreset;
 use crate::incremental::{
     Checkpoint, CvvdpScore, FrameWorkspace, IncrementalRef, IncrementalState, LinearPlanes, Rect,
+    StridedPlanes,
 };
 use crate::{Cvvdp as NativeCvvdp, CvvdpParams, Error, PYCVVDP_REFERENCE_VERSION};
 use alloc::vec;
@@ -16,8 +17,9 @@ use zenpsy_api::helpers::{self, Assessment, MapData, RgbInput};
 use zenpsy_api::zenpixels::PixelRect;
 use zenpsy_api::{
     Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameView, MapGrid, MapRequest,
-    Metric, MetricError, MetricId, MetricResult, PatchDecision, PatchSession, PreparePatchSession,
-    PrepareReference, ReferenceMemory, ResultMetricExt, Score, ScoreSpec, WarmReference, fail,
+    MapView, Metric, MetricError, MetricId, MetricResult, PatchDecision, PatchSession,
+    PreparePatchSession, PrepareReference, ReferenceMemory, ResultMetricExt, Score, ScoreSpec,
+    WarmReference, fail,
 };
 
 const FAMILY: &str = "cvvdp";
@@ -46,8 +48,8 @@ fn classify(e: &Error) -> ErrorKind {
             ErrorKind::DimensionMismatch
         }
         Error::InvalidFps | Error::TooShortForFilter { .. } => ErrorKind::InvalidConfig,
+        Error::MixedSampleTypes | Error::UnsupportedPixelFormat => ErrorKind::UnsupportedInput,
         Error::NoFrames | Error::NoWarmReference => ErrorKind::Internal,
-        _ => ErrorKind::Internal,
     }
 }
 
@@ -124,8 +126,46 @@ impl Evaluation for ScalarEval {
     }
 }
 
+/// Zero-allocation stack evaluation for spatial lending (`PreparedCvvdpSpatial::with_evaluation`).
+struct SpatialBorrowedEval<'a> {
+    jod: f64,
+    map: &'a [f32],
+    size: (u32, u32),
+}
+
+impl Evaluation for SpatialBorrowedEval<'_> {
+    fn scores(&self) -> impl Iterator<Item = Score<'_>> {
+        core::iter::once(Score::new(&SPATIAL_SCORES[0], self.jod))
+    }
+
+    fn maps(&self) -> impl Iterator<Item = MapView<'_>> {
+        (!self.map.is_empty())
+            .then(|| {
+                MapView::from_f32(&SPATIAL_MAPS[0], self.map, self.size.0, self.size.1)
+                    .expect("native map geometry")
+            })
+            .into_iter()
+    }
+}
+
+#[inline]
+fn all_finite(slice: &[f32]) -> bool {
+    const EXP_MASK: u32 = 0x7f80_0000;
+    let (chunks, rem) = slice.as_chunks::<64>();
+    for chunk in chunks {
+        let mut non_finite = 0u32;
+        for &v in chunk {
+            non_finite |= u32::from((v.to_bits() & EXP_MASK) == EXP_MASK);
+        }
+        if non_finite != 0 {
+            return false;
+        }
+    }
+    rem.iter().all(|v| v.is_finite())
+}
+
 enum PlaneSource<'a> {
-    Borrowed(LinearPlanes<'a>),
+    Borrowed(StridedPlanes<'a>),
     Scratch { width: usize, height: usize },
 }
 
@@ -145,17 +185,15 @@ fn extract_into_scratch<'a>(
             ps[0].try_sample_grid::<f32>(),
             ps[1].try_sample_grid::<f32>(),
             ps[2].try_sample_grid::<f32>(),
-        ) && let (Some(s0), Some(s1), Some(s2)) =
-            (g0.as_contiguous(), g1.as_contiguous(), g2.as_contiguous())
-        {
-            if s0.iter().any(|v| !v.is_finite())
-                || s1.iter().any(|v| !v.is_finite())
-                || s2.iter().any(|v| !v.is_finite())
-            {
-                return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+        ) {
+            for g in [&g0, &g1, &g2] {
+                for y in 0..h as u32 {
+                    if !all_finite(g.row(y)) {
+                        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+                    }
+                }
             }
-            let planes = native(LinearPlanes::new([s0, s1, s2], w, h, w))?;
-            return Ok(PlaneSource::Borrowed(planes));
+            return Ok(PlaneSource::Borrowed(StridedPlanes::Grids([g0, g1, g2])));
         }
     }
 
@@ -203,7 +241,7 @@ fn extract_into_scratch<'a>(
                 if let Ok(grid) = ps[c].try_sample_grid::<f32>() {
                     for y in 0..h as u32 {
                         let row = grid.row(y);
-                        if row.iter().any(|v| !v.is_finite()) {
+                        if !all_finite(row) {
                             return fail(
                                 MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY),
                             );
@@ -239,7 +277,7 @@ fn with_planes<T>(
     opts: EvalOpts<'_>,
     min_size: (u32, u32),
     scratch: &mut [Vec<f32>; 3],
-    f: impl FnOnce(LinearPlanes<'_>) -> MetricResult<T>,
+    f: impl FnOnce(StridedPlanes<'_>) -> MetricResult<T>,
 ) -> MetricResult<T> {
     match extract_into_scratch(frame, opts, min_size, scratch)? {
         PlaneSource::Borrowed(planes) => f(planes),
@@ -250,7 +288,7 @@ fn with_planes<T>(
                 height,
                 width,
             ))?;
-            f(planes)
+            f(StridedPlanes::Uniform(planes))
         }
     }
 }
@@ -377,6 +415,15 @@ impl Metric for CvvdpSpatial {
 impl PrepareReference for CvvdpSpatial {
     type Prepared = PreparedCvvdpSpatial;
 
+    fn reference_memory(&self, width: u32, height: u32) -> Option<ReferenceMemory> {
+        let px = u64::from(width).checked_mul(u64::from(height))?;
+        // Canonical CPU scorer retains full-res DKL + Weber pyramid (~96 B/px persistent, ~160 B/px scratch).
+        Some(ReferenceMemory::new(
+            px.saturating_mul(96),
+            Some(px.saturating_mul(160)),
+        ))
+    }
+
     fn warm_reference(
         &self,
         reference: &FrameView<'_>,
@@ -396,7 +443,7 @@ impl PrepareReference for CvvdpSpatial {
                 params,
                 self.preset.geometry(),
             ))?;
-            scorer.warm_linear_reference(planes);
+            scorer.warm_linear_reference_strided(planes);
             opts.checkpoint()?;
             Ok(scorer)
         })?;
@@ -413,6 +460,7 @@ impl WarmReference for PreparedCvvdpSpatial {
 
     fn release_scratch(&mut self) {
         self.scratch = [Vec::new(), Vec::new(), Vec::new()];
+        self.scorer.release_candidate_scratch();
     }
 
     fn evaluate(
@@ -422,22 +470,49 @@ impl WarmReference for PreparedCvvdpSpatial {
     ) -> MetricResult<Assessment> {
         spatial_options(opts)?;
         let want_map = !matches!(opts.map_request(), MapRequest::None);
-        let (score, map) = with_planes(candidate, opts, (8, 8), &mut self.scratch, |planes| {
-            native(self.scorer.score_warm_linear_reference(planes, want_map))
+        let scorer = &mut self.scorer;
+        let score = with_planes(candidate, opts, (8, 8), &mut self.scratch, |planes| {
+            native(scorer.score_warm_linear_reference_strided(planes, want_map))
         })?;
         opts.checkpoint()?;
         let mut maps = Vec::new();
-        if let Some(map) = map {
+        if want_map {
             let (w, h) = candidate.size();
             maps.push(MapData::new(
                 SPATIAL_MAPS[0].clone(),
-                map,
+                self.scorer.last_diffmap().to_vec(),
                 (w as usize, h as usize),
                 w as usize,
                 MapGrid::new(w, h)?,
             )?);
         }
         Assessment::new(&SPATIAL_SCORES, vec![f64::from(score)], maps)
+    }
+
+    fn with_evaluation(
+        &mut self,
+        candidate: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+        consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
+    ) -> MetricResult<()> {
+        spatial_options(opts)?;
+        let want_map = !matches!(opts.map_request(), MapRequest::None);
+        let scorer = &mut self.scorer;
+        let score = with_planes(candidate, opts, (8, 8), &mut self.scratch, |planes| {
+            native(scorer.score_warm_linear_reference_strided(planes, want_map))
+        })?;
+        opts.checkpoint()?;
+        let map = if want_map {
+            self.scorer.last_diffmap()
+        } else {
+            &[]
+        };
+        let eval = SpatialBorrowedEval {
+            jod: f64::from(score),
+            map,
+            size: candidate.size(),
+        };
+        consumer(&EvaluationRef::new(&eval))
     }
 }
 
@@ -510,7 +585,7 @@ impl PrepareReference for Cvvdp {
         let mut scratch = [Vec::new(), Vec::new(), Vec::new()];
         let iref = with_planes(reference, opts, (8, 8), &mut scratch, |planes| {
             opts.checkpoint()?;
-            native(IncrementalRef::from_preset(preset, planes))
+            native(IncrementalRef::from_preset_strided(preset, planes))
         })?;
         opts.checkpoint()?;
         Ok(PreparedCvvdp {
@@ -546,7 +621,7 @@ impl WarmReference for PreparedCvvdp {
         let ws = &mut self.workspace;
         let score = with_planes(candidate, opts, (8, 8), &mut self.scratch, |planes| {
             opts.checkpoint()?;
-            native(ws.compare(iref, planes))
+            native(ws.compare_strided(iref, planes))
         })?;
         opts.checkpoint()?;
         build_assessment(score)
@@ -564,7 +639,7 @@ impl WarmReference for PreparedCvvdp {
         let ws = &mut self.workspace;
         let score = with_planes(candidate, opts, (8, 8), &mut self.scratch, |planes| {
             opts.checkpoint()?;
-            native(ws.compare(iref, planes))
+            native(ws.compare_strided(iref, planes))
         })?;
         opts.checkpoint()?;
         let eval = ScalarEval { score };
@@ -593,7 +668,7 @@ impl PreparePatchSession for PreparedCvvdp {
         let mut patch_buf = [Vec::new(), Vec::new(), Vec::new()];
         let state = with_planes(baseline, opts, (8, 8), &mut patch_buf, |planes| {
             opts.checkpoint()?;
-            native(IncrementalState::new(&self.reference, planes))
+            native(IncrementalState::new_strided(&self.reference, planes))
         })?;
         for v in &mut patch_buf {
             *v = Vec::new();
@@ -642,7 +717,7 @@ impl PatchSession for CvvdpPatchSession<'_> {
         let iref = self.reference;
         let state = with_planes(baseline, opts, (8, 8), &mut self.patch_buf, |planes| {
             opts.checkpoint()?;
-            native(IncrementalState::new(iref, planes))
+            native(IncrementalState::new_strided(iref, planes))
         })?;
         self.state = state;
         build_assessment(self.state.score())
@@ -661,7 +736,7 @@ impl PatchSession for CvvdpPatchSession<'_> {
         let state = &mut self.state;
         let cp = &mut self.checkpoint;
         let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
-            let s = native(state.update_patch_checkpointed(iref, rect, planes, cp))?;
+            let s = native(state.update_patch_checkpointed_strided(iref, rect, planes, cp))?;
             state.rollback(cp);
             Ok(s)
         })?;
@@ -682,7 +757,7 @@ impl PatchSession for CvvdpPatchSession<'_> {
         let state = &mut self.state;
         let cp = &mut self.checkpoint;
         let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
-            let s = native(state.update_patch_checkpointed(iref, rect, planes, cp))?;
+            let s = native(state.update_patch_checkpointed_strided(iref, rect, planes, cp))?;
             state.rollback(cp);
             Ok(s)
         })?;
@@ -702,7 +777,7 @@ impl PatchSession for CvvdpPatchSession<'_> {
         let iref = self.reference;
         let state = &mut self.state;
         let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
-            native(state.update_patch(iref, rect, planes))
+            native(state.update_patch_strided(iref, rect, planes))
         })?;
         build_assessment(score)
     }
@@ -720,7 +795,7 @@ impl PatchSession for CvvdpPatchSession<'_> {
         let iref = self.reference;
         let state = &mut self.state;
         let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
-            native(state.update_patch(iref, rect, planes))
+            native(state.update_patch_strided(iref, rect, planes))
         })?;
         let eval = ScalarEval { score };
         consumer(&EvaluationRef::new(&eval))
@@ -742,7 +817,7 @@ impl PatchSession for CvvdpPatchSession<'_> {
         let state = &mut self.state;
         let cp = &mut self.checkpoint;
         let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
-            native(state.update_patch_checkpointed(iref, rect, planes, cp))
+            native(state.update_patch_checkpointed_strided(iref, rect, planes, cp))
         })?;
         let eval = ScalarEval { score };
         match decide(&EvaluationRef::new(&eval)) {

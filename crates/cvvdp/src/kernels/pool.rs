@@ -270,16 +270,16 @@ pub fn do_pooling_and_jod_still_3ch(q_per_ch: &[[f32; 3]]) -> f32 {
 
     let mut q_sc = [0.0_f32; 3];
     for c in 0..3 {
-        let mut weighted = Vec::with_capacity(n_levels);
+        let mut acc = 0.0_f32;
         for (k, level) in q_per_ch.iter().enumerate() {
             let per_sband_w = if k == n_levels - 1 {
                 BASEBAND_W[c]
             } else {
                 1.0
             };
-            weighted.push(level[c] * PER_CH_W[c] * per_sband_w);
+            acc += safe_pow_lp(level[c] * PER_CH_W[c] * per_sband_w, BETA_BAND);
         }
-        q_sc[c] = lp_norm_sum(&weighted, BETA_BAND);
+        q_sc[c] = safe_pow_lp(acc, 1.0 / BETA_BAND);
     }
 
     let q_tc = lp_norm_sum(&q_sc, BETA_CH);
@@ -329,16 +329,16 @@ pub fn do_pooling_and_jod_video_4ch(q_per_ch: &[Vec<[f32; 4]>]) -> f32 {
         debug_assert_eq!(frame.len(), n_bands);
         let mut q_sc = [0.0_f32; 4];
         for (c, q) in q_sc.iter_mut().enumerate() {
-            let mut weighted = Vec::with_capacity(n_bands);
+            let mut acc = 0.0_f32;
             for (b, band) in frame.iter().enumerate() {
                 let per_sband_w = if b == n_bands - 1 {
                     BASEBAND_W_4[c]
                 } else {
                     1.0
                 };
-                weighted.push(band[c] * PER_CH_W_4[c] * per_sband_w);
+                acc += safe_pow_lp(band[c] * PER_CH_W_4[c] * per_sband_w, BETA_BAND);
             }
-            *q = lp_norm_sum(&weighted, BETA_BAND);
+            *q = safe_pow_lp(acc, 1.0 / BETA_BAND);
         }
         q_tc.push(lp_norm_sum(&q_sc, BETA_CH));
     }

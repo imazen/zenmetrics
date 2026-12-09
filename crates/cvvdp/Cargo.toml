@@ -22,7 +22,7 @@ avx512 = ["zenmetrics-math/avx512", "archmage/avx512", "magetypes/avx512"]
 # Use the standard library — most users want this. With `std` disabled
 # the crate falls back to `core + alloc` only, which is what no_std
 # wasm32 targets need.
-std = ["zenmetrics-abstractions/std", "zenmetrics-math/std", "serde_json/std", "zenpixels/std"]
+std = ["zenmetrics-abstractions/std", "zenmetrics-math/std", "serde_json/std", "zenpixels/std", "zenpixels-convert?/std"]
 # Allocator-only build. `alloc` is implied — kept as a feature to
 # make intent explicit. no_std + alloc is the minimum target.
 alloc = []
@@ -62,7 +62,7 @@ rayon = { version = "1.10", optional = true }
 zenpsy-api = { version = "0.1.0", default-features = false, features = ["implementer-helpers"], optional = true }
 zenpixels = { version = "0.6.0", default-features = false }
 zenmetrics-abstractions = { path = "../zenmetrics-abstractions", default-features = false }
-zenpixels-convert = { version = "0.6.1", default-features = false, features = ["std"], optional = true }
+zenpixels-convert = { version = "0.6.1", default-features = false, optional = true }
 
 [dev-dependencies]
 zenbench = "0.1.7"

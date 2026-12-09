@@ -153,7 +153,7 @@ pub(crate) fn gausspyr_reduce(
     src: &[f32],
     sw: usize,
     sh: usize,
-    _scratch: &mut PyramidScratch,
+    scratch: &mut PyramidScratch,
     dst: &mut Vec<f32>,
 ) -> (usize, usize) {
     let dw = sw.div_ceil(2);
@@ -167,7 +167,7 @@ pub(crate) fn gausspyr_reduce(
     // `+=` boundary patches run — the `sw × dh` scratch round-trip is
     // eliminated. Bit-identical to the split-pass chain: every element
     // sees the same ops in the same order.
-    crate::simd_pyramid::reduce_fused_pass(src, sw, sh, dw, dh, dst);
+    crate::simd_pyramid::reduce_fused_pass(src, sw, sh, dw, dh, &mut scratch.vscratch, dst);
     (dw, dh)
 }
 

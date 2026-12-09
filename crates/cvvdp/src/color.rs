@@ -466,9 +466,14 @@ pub(crate) fn linear_planes_to_dkl_planar(
     out_vy: &mut Vec<f32>,
 ) {
     debug_assert!(padded_width >= width);
-    debug_assert_eq!(r.len(), padded_width * height);
-    debug_assert_eq!(g.len(), padded_width * height);
-    debug_assert_eq!(b.len(), padded_width * height);
+    let min_len = if height == 0 {
+        0
+    } else {
+        (height - 1) * padded_width + width
+    };
+    debug_assert!(r.len() >= min_len);
+    debug_assert!(g.len() >= min_len);
+    debug_assert!(b.len() >= min_len);
     let n = width * height;
     out_a.resize(n, 0.0);
     out_rg.resize(n, 0.0);
@@ -545,6 +550,211 @@ pub(crate) fn linear_planes_to_dkl_planar(
             },
         );
     }
+}
+
+/// Convert independently-strided planar linear-RGB (`[R, G, B]`) into
+/// contiguous DKL planes without copying source planes.
+#[cfg(feature = "zenpsy")]
+pub(crate) fn strided_planes_to_dkl_planar(
+    planes: crate::incremental::StridedPlanes<'_>,
+    display: DisplayModel,
+    out_a: &mut Vec<f32>,
+    out_rg: &mut Vec<f32>,
+    out_vy: &mut Vec<f32>,
+) {
+    let width = planes.width();
+    let height = planes.height();
+    let n = width * height;
+    out_a.resize(n, 0.0);
+    out_rg.resize(n, 0.0);
+    out_vy.resize(n, 0.0);
+    if matches!(display.primaries, Primaries::Bt709) {
+        let m = display.primaries.linear_rgb_to_dkl();
+        let s = display.y_peak - display.y_black;
+        let bias = display.y_black + display.y_refl;
+        crate::par::map3_rows(
+            &mut out_a[..n],
+            &mut out_rg[..n],
+            &mut out_vy[..n],
+            width,
+            |y0, oa, org, ovy| {
+                let rows = oa.len() / width;
+                for yl in 0..rows {
+                    let y = y0 + yl;
+                    let r = planes.row(0, y);
+                    let g = planes.row(1, y);
+                    let b = planes.row(2, y);
+                    let dst_row = yl * width;
+                    for x in 0..width {
+                        let lr = s * r[x] + bias;
+                        let lg = s * g[x] + bias;
+                        let lb = s * b[x] + bias;
+                        let i = dst_row + x;
+                        oa[i] = m[0][0] * lr + m[0][1] * lg + m[0][2] * lb;
+                        org[i] = m[1][0] * lr + m[1][1] * lg + m[1][2] * lb;
+                        ovy[i] = m[2][0] * lr + m[2][1] * lg + m[2][2] * lb;
+                    }
+                }
+            },
+        );
+    } else {
+        crate::par::map3_rows(
+            &mut out_a[..n],
+            &mut out_rg[..n],
+            &mut out_vy[..n],
+            width,
+            |y0, oa, org, ovy| {
+                let rows = oa.len() / width;
+                for yl in 0..rows {
+                    let y = y0 + yl;
+                    let r = planes.row(0, y);
+                    let g = planes.row(1, y);
+                    let b = planes.row(2, y);
+                    let dst_row = yl * width;
+                    for x in 0..width {
+                        let (a, rg, vy) =
+                            display_linear_rgb_to_dkl_scalar(r[x], g[x], b[x], display);
+                        let i = dst_row + x;
+                        oa[i] = a;
+                        org[i] = rg;
+                        ovy[i] = vy;
+                    }
+                }
+            },
+        );
+    }
+}
+
+/// Zero-copy row-wise conversion from an `RGB8_SRGB` `zenpixels::PixelView`
+/// (packed, strided, or banded) directly into contiguous DKL planes.
+/// Bit-identical to [`srgb_to_dkl_planar`].
+#[cfg(feature = "pixels")]
+pub(crate) fn srgb_view_to_dkl_planar(
+    view: &zenpixels::PixelView<'_>,
+    display: DisplayModel,
+    out_a: &mut Vec<f32>,
+    out_rg: &mut Vec<f32>,
+    out_vy: &mut Vec<f32>,
+) {
+    let width = view.width() as usize;
+    let height = view.height() as usize;
+    let n = width * height;
+    out_a.resize(n, 0.0);
+    out_rg.resize(n, 0.0);
+    out_vy.resize(n, 0.0);
+    if srgb_bt709_fast(&display) {
+        let m = display.primaries.linear_rgb_to_dkl();
+        let s = display.y_peak - display.y_black;
+        let bias = display.y_black + display.y_refl;
+        let ls = scaled_srgb_lut(s, bias);
+        crate::par::map3_rows(
+            &mut out_a[..n],
+            &mut out_rg[..n],
+            &mut out_vy[..n],
+            width,
+            |y0, oa, org, ovy| {
+                let rows = oa.len() / width;
+                for yl in 0..rows {
+                    let src = view.row((y0 + yl) as u32);
+                    let dst = yl * width;
+                    srgb8_dkl_lut_packed(
+                        &src[..width * 3],
+                        &ls,
+                        &m,
+                        &mut oa[dst..dst + width],
+                        &mut org[dst..dst + width],
+                        &mut ovy[dst..dst + width],
+                    );
+                }
+            },
+        );
+        return;
+    }
+    crate::par::map3_rows(
+        &mut out_a[..n],
+        &mut out_rg[..n],
+        &mut out_vy[..n],
+        width,
+        |y0, oa, org, ovy| {
+            let rows = oa.len() / width;
+            for yl in 0..rows {
+                let src = view.row((y0 + yl) as u32);
+                let dst = yl * width;
+                for x in 0..width {
+                    let (a, rg, vy) = display_byte_to_dkl_scalar(
+                        src[x * 3],
+                        src[x * 3 + 1],
+                        src[x * 3 + 2],
+                        display,
+                    );
+                    oa[dst + x] = a;
+                    org[dst + x] = rg;
+                    ovy[dst + x] = vy;
+                }
+            }
+        },
+    );
+}
+
+/// Convert any `zenpixels::PixelView` row-by-row via `RowPlan` into a single
+/// reusable `width * 3` scratch row and immediately transform to DKL planes.
+#[cfg(feature = "pixels")]
+pub(crate) fn converted_view_to_dkl_planar(
+    view: &zenpixels::PixelView<'_>,
+    plan: &zenpixels_convert::RowPlan,
+    row_buf: &mut Vec<u8>,
+    display: DisplayModel,
+    out_a: &mut Vec<f32>,
+    out_rg: &mut Vec<f32>,
+    out_vy: &mut Vec<f32>,
+) -> core::result::Result<(), zenpixels_convert::ConvertError> {
+    let width = view.width() as usize;
+    let height = view.height() as usize;
+    let n = width * height;
+    let row_bytes = width * 3;
+    row_buf.resize(row_bytes, 0);
+    out_a.resize(n, 0.0);
+    out_rg.resize(n, 0.0);
+    out_vy.resize(n, 0.0);
+    let fast = srgb_bt709_fast(&display);
+    let m = display.primaries.linear_rgb_to_dkl();
+    let ls = if fast {
+        scaled_srgb_lut(
+            display.y_peak - display.y_black,
+            display.y_black + display.y_refl,
+        )
+    } else {
+        [0.0; 256]
+    };
+    for y in 0..height {
+        let src_row = view.row(y as u32);
+        plan.convert_row(src_row, &mut row_buf[..row_bytes], width as u32)
+            .map_err(|e| e.decompose().0)?;
+        let dst = y * width;
+        if fast {
+            srgb8_dkl_lut_packed(
+                &row_buf[..row_bytes],
+                &ls,
+                &m,
+                &mut out_a[dst..dst + width],
+                &mut out_rg[dst..dst + width],
+                &mut out_vy[dst..dst + width],
+            );
+        } else {
+            for x in 0..width {
+                let (a, rg, vy) = display_byte_to_dkl_scalar(
+                    row_buf[x * 3],
+                    row_buf[x * 3 + 1],
+                    row_buf[x * 3 + 2],
+                    display,
+                );
+                out_a[dst + x] = a;
+                out_rg[dst + x] = rg;
+                out_vy[dst + x] = vy;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

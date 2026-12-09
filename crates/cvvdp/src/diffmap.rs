@@ -43,12 +43,14 @@
 //! - For any non-identical input, `diffmap.iter().sum() > 0`.
 //! - `diffmap.len() == width * height`.
 
+#[cfg(test)]
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::pool::{BASEBAND_W, BETA_CH, PER_CH_W};
 
 /// Accumulator: per-channel summed-band per-pixel error.
+#[derive(Default)]
 pub(crate) struct DiffmapAccum {
     pub w: usize,
     pub h: usize,
@@ -57,11 +59,24 @@ pub(crate) struct DiffmapAccum {
 }
 
 impl DiffmapAccum {
+    #[cfg(test)]
     pub(crate) fn new(w: usize, h: usize) -> Self {
         Self {
             w,
             h,
             channels: [vec![0.0; w * h], vec![0.0; w * h], vec![0.0; w * h]],
+        }
+    }
+
+    /// Resize and zero all three channel accumulators in place, reusing
+    /// existing heap capacity across calls.
+    pub(crate) fn reset(&mut self, w: usize, h: usize) {
+        let n = w * h;
+        self.w = w;
+        self.h = h;
+        for ch in &mut self.channels {
+            ch.clear();
+            ch.resize(n, 0.0);
         }
     }
 }
@@ -123,7 +138,7 @@ fn upsample_add(
 /// per-channel weight selection).
 pub(crate) fn accumulate_band_diffmap(
     accum: &mut DiffmapAccum,
-    d_per_ch: &[Vec<f32>; 3],
+    d_per_ch: [&[f32]; 3],
     bw: usize,
     bh: usize,
     is_baseband: bool,
@@ -134,15 +149,17 @@ pub(crate) fn accumulate_band_diffmap(
     for c in 0..3 {
         let band_w = if is_baseband { BASEBAND_W[c] } else { 1.0 };
         let w_ch = band_w * PER_CH_W[c];
-        upsample_add(&d_per_ch[c], bw, bh, &mut accum.channels[c], dw, dh, w_ch);
+        upsample_add(d_per_ch[c], bw, bh, &mut accum.channels[c], dw, dh, w_ch);
     }
 }
 
-/// Fold the per-channel accumulators into a single per-pixel
-/// non-negative diffmap via the `BETA_CH`-norm Minkowski combine.
-pub(crate) fn finalize_diffmap(accum: DiffmapAccum) -> Vec<f32> {
+/// Fold the per-channel accumulators into `out` as a single per-pixel
+/// non-negative diffmap via the `BETA_CH`-norm Minkowski combine,
+/// reusing `out`'s allocation across calls.
+pub(crate) fn finalize_diffmap_into(accum: &DiffmapAccum, out: &mut Vec<f32>) {
     let n = accum.w * accum.h;
-    let mut out = vec![0.0_f32; n];
+    out.clear();
+    out.resize(n, 0.0);
     let p = BETA_CH;
     for i in 0..n {
         let a = accum.channels[0][i].max(0.0);
@@ -154,6 +171,14 @@ pub(crate) fn finalize_diffmap(accum: DiffmapAccum) -> Vec<f32> {
         let sum = a.powf(p) + rg.powf(p) + vy.powf(p);
         out[i] = sum.powf(1.0 / p);
     }
+}
+
+/// Fold the per-channel accumulators into a single per-pixel
+/// non-negative diffmap via the `BETA_CH`-norm Minkowski combine.
+#[cfg(test)]
+pub(crate) fn finalize_diffmap(accum: DiffmapAccum) -> Vec<f32> {
+    let mut out = Vec::new();
+    finalize_diffmap_into(&accum, &mut out);
     out
 }
 

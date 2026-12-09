@@ -420,6 +420,7 @@ fn reduce_fused_inner(
     sh: usize,
     dw: usize,
     dh: usize,
+    serial_scratch: &mut Vec<f32>,
     dst: &mut [f32],
 ) {
     let k = GAUSS5;
@@ -432,11 +433,13 @@ fn reduce_fused_inner(
     debug_assert_eq!(dst.len(), dw * dh);
     let n_groups_v = sw / 16;
     let n_groups_h = dw / 16;
-    crate::par::map_rows(dst, dw, |y0, dst| {
+    let p_len = dw + 24;
+    crate::par::map_rows_scratch(dst, dw, serial_scratch, sw + 2 * p_len, |y0, dst, buf| {
         let band_dh = dst.len() / dw;
-        let mut vrow = alloc::vec![0.0f32; sw];
-        let mut pe = alloc::vec![0.0f32; dw + 24];
-        let mut po = alloc::vec![0.0f32; dw + 24];
+        let (vrow, rest) = buf.split_at_mut(sw);
+        let (pe, po) = rest.split_at_mut(p_len);
+        pe.fill(0.0);
+        po.fill(0.0);
         for dy_l in 0..band_dh {
             let dy = y0 + dy_l;
             let cy = 2 * dy as isize;
@@ -595,6 +598,7 @@ fn reduce_fused_inner(
     sh: usize,
     dw: usize,
     dh: usize,
+    serial_scratch: &mut Vec<f32>,
     dst: &mut [f32],
 ) {
     let k = GAUSS5;
@@ -607,11 +611,13 @@ fn reduce_fused_inner(
     debug_assert_eq!(dst.len(), dw * dh);
     let n_groups_v = sw / 8;
     let n_groups_h = dw / 8;
-    crate::par::map_rows(dst, dw, |y0, dst| {
+    let p_len = dw + 16;
+    crate::par::map_rows_scratch(dst, dw, serial_scratch, sw + 2 * p_len, |y0, dst, buf| {
         let band_dh = dst.len() / dw;
-        let mut vrow = alloc::vec![0.0f32; sw];
-        let mut pe = alloc::vec![0.0f32; dw + 16];
-        let mut po = alloc::vec![0.0f32; dw + 16];
+        let (vrow, rest) = buf.split_at_mut(sw);
+        let (pe, po) = rest.split_at_mut(p_len);
+        pe.fill(0.0);
+        po.fill(0.0);
         for dy_l in 0..band_dh {
             let dy = y0 + dy_l;
             let cy = 2 * dy as isize;
@@ -770,11 +776,12 @@ pub(crate) fn reduce_fused_pass(
     sh: usize,
     dw: usize,
     dh: usize,
+    serial_scratch: &mut Vec<f32>,
     dst: &mut [f32],
 ) {
     debug_assert_eq!(dst.len(), dw * dh);
     archmage::attuned!(
-        reduce_fused_inner(src, sw, sh, dw, dh, dst),
+        reduce_fused_inner(src, sw, sh, dw, dh, serial_scratch, dst),
         [_v4x(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
     );
 }
@@ -2965,7 +2972,8 @@ mod tests {
             let mut want = Vec::new();
             let (dw, dh) = crate::kernels::pyramid::gausspyr_reduce_scalar(&src, sw, sh, &mut want);
             let mut got = alloc::vec![0.0_f32; dw * dh];
-            reduce_fused_pass(&src, sw, sh, dw, dh, &mut got);
+            let mut scratch = Vec::new();
+            reduce_fused_pass(&src, sw, sh, dw, dh, &mut scratch, &mut got);
             for i in 0..want.len() {
                 assert!(
                     (want[i] - got[i]).abs() < 1e-5,

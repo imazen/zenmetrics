@@ -271,6 +271,7 @@ pub mod __simd_equiv_test_api {
 }
 
 /// Failure modes for `Cvvdp::*` and `VideoScorer::*`.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// Buffer length doesn't match `width × height × 3`.
@@ -315,6 +316,9 @@ pub enum Error {
     /// sample type per scorer instance (set by the first `push_*`
     /// call).
     MixedSampleTypes,
+    /// Input pixel format, color space, or orientation is unsupported
+    /// or cannot be converted to sRGB RGB8.
+    UnsupportedPixelFormat,
 }
 
 impl core::fmt::Display for Error {
@@ -346,6 +350,10 @@ impl core::fmt::Display for Error {
             Error::MixedSampleTypes => write!(
                 f,
                 "frame sample type differs from the first pushed frame's (one of u8/u16/f32 per VideoScorer)"
+            ),
+            Error::UnsupportedPixelFormat => write!(
+                f,
+                "unsupported pixel format, orientation, or color conversion"
             ),
         }
     }
