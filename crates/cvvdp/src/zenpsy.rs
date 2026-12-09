@@ -2,6 +2,9 @@
 //! ColorVideoVDP scoring, reusable prepared references, and single-pass
 //! checkpointed incremental [`PatchSession`] RDO with bit-exact rollback.
 
+/// The shared metric contract and its compatible Zenpixels types.
+pub use zenpsy_api;
+
 use crate::display::DisplayPreset;
 use crate::incremental::{
     Checkpoint, CvvdpScore, FrameWorkspace, IncrementalRef, IncrementalState, LinearPlanes, Rect,

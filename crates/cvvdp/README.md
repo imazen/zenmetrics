@@ -125,6 +125,14 @@ This crate is the CPU twin so we can drop the GPU dependency in
 contexts (CI, container deploys, embedded) where shipping a CUDA
 runtime is impractical.
 
+## Zenpixels and incremental scoring
+
+Enable `zenpsy` to use `cvvdp::zenpsy::Cvvdp` with Zenpixels 0.6 packed SDR
+or linear-sRGB F32 planar views. Choose a `DisplayPreset` before preparing
+the reference. The adapter reports JOD and pooled distortion and supports
+patch sessions that reuse the prepared reference. Import the matching
+metric and frame types from `cvvdp::zenpsy::zenpsy_api`.
+
 ## Features
 
 | flag         | default | effect |

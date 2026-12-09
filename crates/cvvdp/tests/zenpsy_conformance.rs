@@ -6,12 +6,11 @@ use zenpsy_api::zenpixels::{
     ColorSpace, PixelRect, PlanarView, PlaneFormat, PlaneRole, PlaneView, SampleType,
 };
 use zenpsy_api::{
-    DynPrepareReference, Erased, EvalOpts, FrameView, PatchDecision, PatchSession,
-    prepare_reference,
+    DynPrepareReference, Erased, ErrorKind, EvalOpts, Evaluation, FrameView, MetricError,
+    PatchDecision, PatchSession, fail, prepare_reference,
 };
 use zenpsy_testkit::{
-    MetricProfile, assert_conformance, check_metric, check_patch_session, check_prepared,
-    check_prepared_erased,
+    MetricProfile, assert_conformance, check_metric, check_prepared, check_prepared_erased,
 };
 
 fn mk_frame(buf: &[Vec<f32>; 3], w: u32, h: u32) -> FrameView<'_> {
@@ -44,7 +43,7 @@ fn mk_frame(buf: &[Vec<f32>; 3], w: u32, h: u32) -> FrameView<'_> {
 }
 
 #[test]
-fn cvvdp_passes_full_zenpsy_testkit_and_patch_session_conformance() {
+fn cvvdp_passes_zenpsy_testkit_and_patch_session_conformance() {
     let profile = MetricProfile::new()
         .with_min_size((8, 8))
         .with_sample_size((64, 64))
@@ -64,8 +63,161 @@ fn cvvdp_passes_full_zenpsy_testkit_and_patch_session_conformance() {
             &Erased::new(Cvvdp::new(preset)).enable_sync().enable_patch(),
             &profile,
         ));
-        assert_conformance(check_patch_session(&Cvvdp::new(preset), &profile, 1e-6));
+        check_patch_fixture(preset);
     }
+}
+
+// The shared fixture's small sample changes can produce JOD 10 even for
+// different pixels. Use visible local distortion for the strict improvement
+// and full-frame splice checks, with the same comparison bound.
+fn check_patch_fixture(preset: DisplayPreset) {
+    const SIDE: u32 = 64;
+    const TOLERANCE: f64 = 1e-6;
+    let opts = EvalOpts::new();
+    let src: [Vec<f32>; 3] = core::array::from_fn(|channel| {
+        (0..SIDE * SIDE)
+            .map(|i| 0.1 + ((i as usize * 41 + channel * 59) % 251) as f32 / 300.0)
+            .collect()
+    });
+    let mut baseline = src.clone();
+    for plane in &mut baseline {
+        for y in 12..52 {
+            for x in 12..52 {
+                let value = &mut plane[y * SIDE as usize + x];
+                *value = 1.0 - *value;
+            }
+        }
+    }
+    let reference = mk_frame(&src, SIDE, SIDE);
+    let distorted = mk_frame(&baseline, SIDE, SIDE);
+    let metric = Cvvdp::new(preset);
+    let prepared = prepare_reference(&metric, &reference, opts).unwrap();
+    let mut oracle = prepare_reference(&metric, &reference, opts).unwrap();
+    let mut session = prepared.prepare_patch_session(&distorted, opts).unwrap();
+    let keys = [SCORE_KEY, DISTORTION_KEY];
+    let scores = |out: &zenpsy_api::helpers::Assessment| {
+        keys.map(|key| {
+            out.scores()
+                .find(|score| score.spec.key() == key)
+                .unwrap()
+                .value
+        })
+    };
+    let current = |session: &_| {
+        let mut values = [0.0; 2];
+        PatchSession::with_current(session, &mut |out| {
+            values = keys.map(|key| out.score(key).unwrap().value);
+            Ok(())
+        })
+        .unwrap();
+        values
+    };
+    let equivalent = |observed: [f64; 2], expected: [f64; 2]| {
+        for (actual, reference) in observed.into_iter().zip(expected) {
+            assert!(
+                (actual - reference).abs() <= TOLERANCE,
+                "{preset:?}: {actual} vs {reference}"
+            );
+        }
+    };
+    let splice = |dst: &mut [Vec<f32>; 3], rect: PixelRect| {
+        for (dst, src) in dst.iter_mut().zip(&src) {
+            for y in rect.y..rect.y + rect.height {
+                let start = (y * SIDE + rect.x) as usize;
+                let row = start..start + rect.width as usize;
+                dst[row.clone()].copy_from_slice(&src[row]);
+            }
+        }
+    };
+    let base = current(&session);
+    assert!(
+        base[0] < 10.0,
+        "{preset:?} fixture must have visible distortion"
+    );
+    equivalent(base, scores(&oracle.score(&distorted, opts).unwrap()));
+    let rects = [
+        PixelRect::new(16, 16, 32, 32),
+        PixelRect::new(7, 5, 13, 11),
+        PixelRect::new(55, 57, 9, 7),
+        PixelRect::new(11, 13, 1, 1),
+        PixelRect::new(0, 0, SIDE, SIDE),
+    ];
+    let invalid = PixelRect::new(SIDE, 0, 1, 1);
+    let one_pixel = reference.crop(rects[3]).unwrap();
+    assert_eq!(
+        session
+            .probe_patch(invalid, &one_pixel, opts)
+            .err()
+            .expect("out-of-bounds patch must fail")
+            .error()
+            .kind(),
+        ErrorKind::DimensionMismatch,
+    );
+    assert_eq!(current(&session).map(f64::to_bits), base.map(f64::to_bits));
+    for (i, rect) in rects.into_iter().enumerate() {
+        let mut candidate = baseline.clone();
+        splice(&mut candidate, rect);
+        let expected = oracle
+            .score(&mk_frame(&candidate, SIDE, SIDE), opts)
+            .unwrap();
+        let patch = reference.crop(rect).unwrap();
+        let actual = scores(&session.probe_patch(rect, &patch, opts).unwrap());
+        equivalent(actual, scores(&expected));
+        if i == 0 || i == rects.len() - 1 {
+            assert!(
+                actual[0] > base[0],
+                "{preset:?} {rect:?}: {actual:?} vs {base:?}"
+            );
+        }
+        assert_eq!(current(&session).map(f64::to_bits), base.map(f64::to_bits));
+    }
+    let rect = rects[0];
+    let patch = reference.crop(rect).unwrap();
+    let probed = scores(&session.probe_patch(rect, &patch, opts).unwrap());
+    assert_eq!(
+        session
+            .try_patch(rect, &patch, opts, &mut |out| {
+                equivalent(keys.map(|key| out.score(key).unwrap().value), probed);
+                Ok(PatchDecision::Rollback)
+            })
+            .unwrap(),
+        PatchDecision::Rollback
+    );
+    assert_eq!(current(&session).map(f64::to_bits), base.map(f64::to_bits));
+    let error = session
+        .try_patch(rect, &patch, opts, &mut |_| {
+            fail(MetricError::new(ErrorKind::UnsupportedRequest).with_message("patch-sentinel"))
+        })
+        .unwrap_err();
+    assert_eq!(error.error().kind(), ErrorKind::UnsupportedRequest);
+    assert_eq!(error.error().message(), Some("patch-sentinel"));
+    assert_eq!(current(&session).map(f64::to_bits), base.map(f64::to_bits));
+
+    let mut candidate = baseline.clone();
+    for (i, rect) in rects[..3].iter().copied().enumerate() {
+        let patch = reference.crop(rect).unwrap();
+        splice(&mut candidate, rect);
+        if i == 0 {
+            assert_eq!(
+                session
+                    .try_patch(rect, &patch, opts, &mut |_| Ok(PatchDecision::Commit))
+                    .unwrap(),
+                PatchDecision::Commit
+            );
+            equivalent(current(&session), probed);
+        } else {
+            session.apply_patch(rect, &patch, opts).unwrap();
+        }
+        let expected = oracle
+            .score(&mk_frame(&candidate, SIDE, SIDE), opts)
+            .unwrap();
+        equivalent(current(&session), scores(&expected));
+    }
+    equivalent(
+        scores(&session.reset_candidate(&distorted, opts).unwrap()),
+        base,
+    );
+    session.release_scratch();
 }
 
 #[test]

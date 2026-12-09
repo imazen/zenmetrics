@@ -1,5 +1,5 @@
 # cvvdp public API — additions from non-default features
-# features: alloc,avx512,cvvdp-strip-parity-big,parallel,pixels,std
+# features: alloc,avx512,cvvdp-strip-parity-big,parallel,pixels,std,zenpsy
 # (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
 # Encodings: crate-name prefix stripped; auto traits collapse to a
 # count + exceptions; trait impls collapse to one roster line per
@@ -9,11 +9,38 @@
 
 ## summary
 #
+#   pub modules                                 1
+#   pub types (struct/enum/trait/alias)         3
+#   pub consts/statics                          4
 #   inherent methods                            1
+#   re-exports                                  1
+#   trait roster entries (type × trait)        15
+#   auto-trait-complete types                   3
 #
 # per-module pub lines:
-#   (root)                            1
+#   (root)                            4
+#   zenpsy                            6
 
-## items (1 lines)
+## items (10 lines)
 
+pub mod zenpsy
+pub use zenpsy::zenpsy_api
+pub struct zenpsy::Cvvdp
+pub const fn zenpsy::Cvvdp::new(display::DisplayPreset) -> Self
+pub const fn zenpsy::Cvvdp::preset(&self) -> display::DisplayPreset
+pub struct zenpsy::CvvdpPatchSession<'a>
+pub struct zenpsy::PreparedCvvdp
+pub const zenpsy::DISTORTION_KEY: &str
+pub const zenpsy::SCORE_KEY: &str
 pub fn Cvvdp::score_pixels(&mut self, zenpixels::buffer::PixelSlice<'_>, zenpixels::buffer::PixelSlice<'_>) -> Result<f32>
+
+## trait impls (4 types)
+
+zenpsy::Cvvdp: Clone, Copy, Debug, Default, Forget, Move, zenpsy_api::metric::Metric, zenpsy_api::metric::PrepareReference
+zenpsy::CvvdpPatchSession<'_>: zenpsy_api::patch::PatchSession
+zenpsy::CvvdpPatchSession<'a>: Forget, Move
+zenpsy::PreparedCvvdp: Forget, Move, zenpsy_api::metric::WarmReference, zenpsy_api::patch::PreparePatchSession
+
+## auto traits
+
+3 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe

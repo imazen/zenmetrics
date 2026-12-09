@@ -26,6 +26,7 @@ std = ["zenmetrics-abstractions/std", "zenmetrics-math/std"]
 # Allocator-only build. `alloc` is implied — kept as a feature to
 # make intent explicit. no_std + alloc is the minimum target.
 alloc = []
+## Zenpixels 0.6 frame views and ZenPsyAPI scoring and patch sessions.
 zenpsy = ["dep:zenpsy-api"]
 # Rayon-backed per-band parallelism. Implies std (rayon requires std).
 parallel = ["std", "dep:rayon"]

@@ -596,7 +596,7 @@ fn expand_v_even_inner(token: Token, prev: &[f32], cur: &[f32], next: &[f32], ou
         let vp = f32x8::from_slice_t(token, &prev[i..i + 8]);
         let vc = f32x8::from_slice_t(token, &cur[i..i + 8]);
         let vn = f32x8::from_slice_t(token, &next[i..i + 8]);
-        let res = c01.mul_add(vp + vn, c08 * vc);
+        let res = c01.mul_add_relaxed(vp + vn, c08 * vc);
         out[i..i + 8].copy_from_slice(&res.to_array());
         i += 8;
     }
@@ -653,7 +653,7 @@ fn expand_h_pairs_inner(token: Token, v: &[f32], base_j: usize, pairs: usize, ou
         let vp = f32x8::from_slice_t(token, &v[j - 1..j + 7]);
         let vc = f32x8::from_slice_t(token, &v[j..j + 8]);
         let vn = f32x8::from_slice_t(token, &v[j + 1..j + 9]);
-        let ev = c01.mul_add(vp + vn, c08 * vc).to_array();
+        let ev = c01.mul_add_relaxed(vp + vn, c08 * vc).to_array();
         let od = (half * (vc + vn)).to_array();
         let o = &mut out[2 * k..2 * k + 16];
         o[0] = ev[0];
