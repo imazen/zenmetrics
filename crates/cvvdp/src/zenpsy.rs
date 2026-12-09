@@ -9,14 +9,14 @@ use crate::display::DisplayPreset;
 use crate::incremental::{
     Checkpoint, CvvdpScore, FrameWorkspace, IncrementalRef, IncrementalState, LinearPlanes, Rect,
 };
-use crate::{Error, PYCVVDP_REFERENCE_VERSION};
+use crate::{Cvvdp as NativeCvvdp, CvvdpParams, Error, PYCVVDP_REFERENCE_VERSION};
 use alloc::vec;
 use alloc::vec::Vec;
-use zenpsy_api::helpers::{self, Assessment, RgbInput};
+use zenpsy_api::helpers::{self, Assessment, MapData, RgbInput};
 use zenpsy_api::zenpixels::PixelRect;
 use zenpsy_api::{
-    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameView, MapRequest, Metric,
-    MetricError, MetricId, MetricResult, PatchDecision, PatchSession, PreparePatchSession,
+    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameView, MapGrid, MapRequest,
+    Metric, MetricError, MetricId, MetricResult, PatchDecision, PatchSession, PreparePatchSession,
     PrepareReference, ReferenceMemory, ResultMetricExt, Score, ScoreSpec, WarmReference, fail,
 };
 
@@ -30,6 +30,14 @@ static SCORE_SPECS: [ScoreSpec; 2] = [
     ScoreSpec::new_with_unit(SCORE_KEY, Direction::Higher, "JOD").with_perfect(10.0),
     ScoreSpec::new(DISTORTION_KEY, Direction::Lower).with_perfect(0.0),
 ];
+
+/// Native per-pixel ColorVideoVDP distortion map key.
+pub const MAP_KEY: &str = "diffmap";
+
+static SPATIAL_SCORES: [ScoreSpec; 1] =
+    [ScoreSpec::new_with_unit(SCORE_KEY, Direction::Higher, "JOD").with_perfect(10.0)];
+static SPATIAL_MAPS: [ScoreSpec; 1] =
+    [ScoreSpec::new_with_unit(MAP_KEY, Direction::Lower, "D_px").with_perfect(0.0)];
 
 fn classify(e: &Error) -> ErrorKind {
     match e {
@@ -291,6 +299,145 @@ impl Cvvdp {
     /// Active viewing display preset.
     pub const fn preset(&self) -> DisplayPreset {
         self.preset
+    }
+}
+
+/// ColorVideoVDP prepared scoring with optional native spatial distortion maps.
+///
+/// Uses the canonical CPU pipeline and caches the reference pyramid. Its JOD
+/// score and spatial output come from the same pipeline. Use [`Cvvdp`] for
+/// incremental patch sessions.
+#[derive(Clone, Copy, Debug)]
+pub struct CvvdpSpatial {
+    preset: DisplayPreset,
+}
+
+impl Default for CvvdpSpatial {
+    fn default() -> Self {
+        Self::new(DisplayPreset::Standard4k)
+    }
+}
+
+impl CvvdpSpatial {
+    /// Select the viewing display and geometry for spatial scoring.
+    pub const fn new(preset: DisplayPreset) -> Self {
+        Self { preset }
+    }
+}
+
+/// Owned canonical CPU reference cache for [`CvvdpSpatial`].
+pub struct PreparedCvvdpSpatial {
+    scorer: NativeCvvdp,
+    scratch: [Vec<f32>; 3],
+}
+
+fn spatial_options(opts: EvalOpts<'_>) -> MetricResult<()> {
+    opts.checkpoint()?;
+    helpers::validate_map_request(opts, [MAP_KEY])
+        .map_err(|error| helpers::context(error, FAMILY))?;
+    if cfg!(feature = "parallel") && opts.max_threads().is_some() {
+        return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY));
+    }
+    Ok(())
+}
+
+impl Metric for CvvdpSpatial {
+    type Output = Assessment;
+
+    fn id(&self) -> MetricId {
+        MetricId::new(FAMILY, zenpsy_api::implementation!(1))
+            .with_variant("spatial")
+            .with_reference(alloc::format!("pycvvdp {PYCVVDP_REFERENCE_VERSION}"))
+            .with_config("display", self.preset.name())
+    }
+
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SPATIAL_SCORES
+    }
+
+    fn map_specs(&self) -> &[ScoreSpec] {
+        &SPATIAL_MAPS
+    }
+
+    fn min_size(&self) -> Option<(u32, u32)> {
+        Some((8, 8))
+    }
+
+    fn evaluate(
+        &mut self,
+        reference: &FrameView<'_>,
+        candidate: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Assessment> {
+        self.warm_reference(reference, opts)?
+            .evaluate(candidate, opts)
+    }
+}
+
+impl PrepareReference for CvvdpSpatial {
+    type Prepared = PreparedCvvdpSpatial;
+
+    fn warm_reference(
+        &self,
+        reference: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Prepared> {
+        spatial_options(opts)?;
+        let (w, h) = reference.size();
+        let mut scratch = [Vec::new(), Vec::new(), Vec::new()];
+        let scorer = with_planes(reference, opts, (8, 8), &mut scratch, |planes| {
+            let params = CvvdpParams {
+                display: self.preset.model(),
+                ..CvvdpParams::default()
+            };
+            let mut scorer = native(NativeCvvdp::with_geometry(
+                w,
+                h,
+                params,
+                self.preset.geometry(),
+            ))?;
+            scorer.warm_linear_reference(planes);
+            opts.checkpoint()?;
+            Ok(scorer)
+        })?;
+        Ok(PreparedCvvdpSpatial { scorer, scratch })
+    }
+}
+
+impl WarmReference for PreparedCvvdpSpatial {
+    type Output = Assessment;
+
+    fn is_deterministic(&self) -> bool {
+        true
+    }
+
+    fn release_scratch(&mut self) {
+        self.scratch = [Vec::new(), Vec::new(), Vec::new()];
+    }
+
+    fn evaluate(
+        &mut self,
+        candidate: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Assessment> {
+        spatial_options(opts)?;
+        let want_map = !matches!(opts.map_request(), MapRequest::None);
+        let (score, map) = with_planes(candidate, opts, (8, 8), &mut self.scratch, |planes| {
+            native(self.scorer.score_warm_linear_reference(planes, want_map))
+        })?;
+        opts.checkpoint()?;
+        let mut maps = Vec::new();
+        if let Some(map) = map {
+            let (w, h) = candidate.size();
+            maps.push(MapData::new(
+                SPATIAL_MAPS[0].clone(),
+                map,
+                (w as usize, h as usize),
+                w as usize,
+                MapGrid::new(w, h)?,
+            )?);
+        }
+        Assessment::new(&SPATIAL_SCORES, vec![f64::from(score)], maps)
     }
 }
 

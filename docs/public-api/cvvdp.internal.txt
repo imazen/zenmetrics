@@ -13,7 +13,7 @@
 #   pub consts/statics                          2
 #   free functions                             14
 #   inherent methods                            6
-#   trait roster entries (type × trait)        20
+#   trait roster entries (type × trait)        21
 #
 # per-module pub lines:
 #   (root)                            6
@@ -46,7 +46,7 @@ pub fn incremental::Rect::assert_fields_are_eq(&self)
 pub mod __bench_math
 pub mod __simd_equiv_test_api
 
-## trait impls (20 types)
+## trait impls (21 types)
 
 FrameLayout: TrivialClone
 TempFilter: TrivialClone
@@ -68,3 +68,4 @@ params::PerfMode: TrivialClone
 params::PoolingParams: TrivialClone
 params::Primaries: TrivialClone
 zenpsy::Cvvdp: TrivialClone
+zenpsy::CvvdpSpatial: TrivialClone

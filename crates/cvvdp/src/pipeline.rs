@@ -643,6 +643,11 @@ impl Cvvdp {
         //    across calls.
         let (ra, rrg, rvy, _, _, _) = scratch_dkl_planes(&mut self.scratch);
         srgb_to_dkl_planar(ref_srgb, w, h, display, ra, rrg, rvy);
+        self.cache_full_warm_reference(w, h, n_levels);
+        Ok(())
+    }
+
+    fn cache_full_warm_reference(&mut self, w: usize, h: usize, n_levels: usize) {
         // 2. Build the per-channel weber pyramid into scratch.weber_ref.
         //    Uses local pyramid caches that are freed at function exit
         //    so the warm cache footprint after warm_reference returns
@@ -659,7 +664,38 @@ impl Cvvdp {
         // 3. Mark warm cached. The cache lives entirely in scratch:
         //    DKL planes in scratch.ref_*, weber pyramid in scratch.weber_ref.
         self.warm_active = true;
-        Ok(())
+    }
+
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn warm_linear_reference(&mut self, planes: crate::incremental::LinearPlanes<'_>) {
+        let (w, h) = (self.width, self.height);
+        let n_levels = band_frequencies(self.ppd, w, h).len();
+        let (a, rg, vy, _, _, _) = scratch_dkl_planes(&mut self.scratch);
+        let [r, g, b] = planes.planes;
+        linear_planes_to_dkl_planar(r, g, b, w, h, planes.stride, self.params.display, a, rg, vy);
+        self.cache_full_warm_reference(w, h, n_levels);
+    }
+
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn score_warm_linear_reference(
+        &mut self,
+        planes: crate::incremental::LinearPlanes<'_>,
+        want_map: bool,
+    ) -> Result<(f32, Option<Vec<f32>>)> {
+        if !self.warm_active {
+            return Err(Error::NoWarmReference);
+        }
+        let (w, h) = (self.width, self.height);
+        if (planes.width, planes.height) != (w, h) {
+            return Err(Error::DimensionMismatch {
+                expected: w * h,
+                got: planes.width * planes.height,
+            });
+        }
+        let (_, _, _, a, rg, vy) = scratch_dkl_planes(&mut self.scratch);
+        let [r, g, b] = planes.planes;
+        linear_planes_to_dkl_planar(r, g, b, w, h, planes.stride, self.params.display, a, rg, vy);
+        self.score_internal_with_warm(want_map)
     }
 
     /// Score against the warm reference.

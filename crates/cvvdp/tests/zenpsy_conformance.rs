@@ -1,9 +1,9 @@
 #![cfg(feature = "zenpsy")]
 
 use cvvdp::display::DisplayPreset;
-use cvvdp::zenpsy::{Cvvdp, DISTORTION_KEY, SCORE_KEY};
+use cvvdp::zenpsy::{Cvvdp, CvvdpSpatial, DISTORTION_KEY, MAP_KEY, SCORE_KEY};
 use zenpsy_api::zenpixels::{
-    ColorSpace, PixelRect, PlanarView, PlaneFormat, PlaneRole, PlaneView, SampleType,
+    ColorSpace, PixelRect, PlanarView, PlaneFormat, PlaneRole, PlaneView, SampleStride, SampleType,
 };
 use zenpsy_api::{
     DynPrepareReference, Erased, ErrorKind, EvalOpts, Evaluation, FrameView, MetricError,
@@ -40,6 +40,89 @@ fn mk_frame(buf: &[Vec<f32>; 3], w: u32, h: u32) -> FrameView<'_> {
             .unwrap()
             .with_color(ColorSpace::LINEAR_SRGB),
     )
+}
+
+#[test]
+fn spatial_adapter_matches_native_map_and_score_with_strided_candidates() {
+    let (w, h) = (67usize, 55usize);
+    let reference: [Vec<f32>; 3] = core::array::from_fn(|channel| {
+        (0..w * h)
+            .map(|i| ((i * 43 + channel * 59) % 251) as f32 / 255.0)
+            .collect()
+    });
+    let mut distorted = reference.clone();
+    for plane in &mut distorted {
+        for y in 13..33 {
+            plane[y * w + 7..y * w + 24].fill(0.8);
+        }
+    }
+
+    let stride = w + 7;
+    let padded: [Vec<f32>; 3] = core::array::from_fn(|channel| {
+        let mut out = vec![f32::NAN; stride * (h - 1) + w];
+        for y in 0..h {
+            out[y * stride..y * stride + w]
+                .copy_from_slice(&distorted[channel][y * w..(y + 1) * w]);
+        }
+        out
+    });
+    let planes = core::array::from_fn::<_, 3, _>(|c| {
+        PlaneView::from_samples_strided(
+            &padded[c],
+            w as u32,
+            h as u32,
+            SampleStride(stride),
+            PlaneFormat::new(
+                [PlaneRole::R, PlaneRole::G, PlaneRole::B][c],
+                SampleType::F32,
+            ),
+        )
+        .unwrap()
+    });
+    let candidate = FrameView::from(
+        PlanarView::new(w as u32, h as u32, &planes)
+            .unwrap()
+            .with_color(ColorSpace::LINEAR_SRGB),
+    );
+
+    let mut native = cvvdp::Cvvdp::new(w as u32, h as u32, cvvdp::CvvdpParams::default()).unwrap();
+    let mut expected = Vec::new();
+    let jod = native
+        .score_from_linear_planes_with_diffmap(
+            &reference[0],
+            &reference[1],
+            &reference[2],
+            &distorted[0],
+            &distorted[1],
+            &distorted[2],
+            w,
+            &mut expected,
+        )
+        .unwrap();
+
+    let source = mk_frame(&reference, w as u32, h as u32);
+    let mut prepared =
+        prepare_reference(&CvvdpSpatial::default(), &source, EvalOpts::new()).unwrap();
+    let score_only = prepared.score(&candidate, EvalOpts::new()).unwrap();
+    assert!(score_only.maps().next().is_none());
+    assert_eq!(
+        score_only.scores().next().unwrap().value.to_bits(),
+        f64::from(jod).to_bits()
+    );
+    prepared
+        .with_evaluation(&candidate, EvalOpts::new().with_map(MAP_KEY), &mut |eval| {
+            assert_eq!(
+                eval.primary_score().unwrap().value.to_bits(),
+                f64::from(jod).to_bits()
+            );
+            let map = eval.map(MAP_KEY).unwrap();
+            for (y, row) in expected.chunks_exact(w).enumerate() {
+                let got = map.f32_row(y as u32).unwrap();
+                assert!(got.iter().zip(row).all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
