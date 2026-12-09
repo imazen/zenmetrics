@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: cvvdp.txt 555 lines (supported surface) | cvvdp.features.txt 22 added (features: alloc,avx512,cvvdp-strip-parity-big,parallel,pixels,std,zenpsy) | cvvdp.internal.txt 42 lines (45 hidden + 0 excluded-feature)
+# files: cvvdp.txt 556 lines (supported surface) | cvvdp.features.txt 22 added (features: alloc,avx512,cvvdp-strip-parity-big,parallel,pixels,std,zenpsy) | cvvdp.internal.txt 42 lines (45 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -16,13 +16,13 @@
 #   free functions                             48
 #   inherent methods                           97
 #   struct fields                              86
-#   enum variants                              97
+#   enum variants                              98
 #   trait roster entries (type × trait)       185
 #   auto-trait-complete types                  32
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
-#   (root)                          135
+#   (root)                          136
 #   diffmap                           6
 #   display                          52
 #   host_scalar                       2
@@ -31,7 +31,7 @@
 #   params                          201
 #   presets                           1
 
-## items (520 lines)
+## items (521 lines)
 
 pub mod cvvdp
 pub mod diffmap
@@ -382,7 +382,7 @@ pub fn params::pq_eotf_scalar(f32) -> f32
 pub fn params::srgb_eotf_scalar(f32) -> f32
 pub mod presets
 pub fn presets::list_presets() -> &'static [&'static str]
-pub enum Error
+#[non_exhaustive] pub enum Error
 pub Error::DimensionMismatch
 pub Error::DimensionMismatch::expected: usize
 pub Error::DimensionMismatch::got: usize
@@ -399,6 +399,7 @@ pub Error::PlaneShapeMismatch::got: usize
 pub Error::TooShortForFilter
 pub Error::TooShortForFilter::filter_len: usize
 pub Error::TooShortForFilter::frames: usize
+pub Error::UnsupportedPixelFormat
 pub enum FrameLayout
 pub FrameLayout::Interleaved
 pub FrameLayout::Planar
