@@ -64,7 +64,7 @@ reference-regions = ["refined2"]
 stable-peak = ["reference-regions"]
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("iir-blur", "unsafe-performance", "internals"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("iir-blur", "unsafe-performance", "internals", "jxl-rdo"))'] }
 
 # Compile the original selected frontend too, retaining its legacy error API.
 [[bin]]
