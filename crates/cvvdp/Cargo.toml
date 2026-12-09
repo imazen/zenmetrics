@@ -1,14 +1,28 @@
 [package]
 name = "cvvdp"
 version = "0.1.0"
-description = "Maximally optimized pure-Rust CPU port of ColorVideoVDP (still-image), SIMD via archmage"
-license = "AGPL-3.0-or-later"
+description = "Pure-Rust CPU port of ColorVideoVDP (still-image and video) with archmage SIMD and ZenPsyAPI support"
+license = "MIT OR Apache-2.0"
 edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
-homepage.workspace = true
+homepage = "https://github.com/imazen/zenmetrics/tree/master/crates/cvvdp"
 repository.workspace = true
-publish = false
+documentation = "https://docs.rs/cvvdp"
+readme = "README.md"
+keywords = ["image", "video", "quality", "cvvdp", "perceptual"]
+categories = ["multimedia::images", "multimedia::video", "algorithms"]
+include = [
+    "/src/**",
+    "/data/**",
+    "/Cargo.toml",
+    "/README.md",
+    "/CHANGELOG.md",
+    "/LICENSE*",
+]
+
+[package.metadata.docs.rs]
+features = ["zenpsy", "pixels"]
 
 # archmage::incant! macro internally checks `cfg(feature = "avx512")`
 # even when no AVX-512 tier is used — suppress the unexpected_cfgs
@@ -17,12 +31,11 @@ publish = false
 [features]
 default = ["std", "parallel"]
 # Opt-in native AVX-512 pyramid and shared math dispatch.
-# zenmetrics-math uses f32x16 at v4/v4x and f32x8 at the other tiers.
-avx512 = ["zenmetrics-math/avx512", "archmage/avx512", "magetypes/avx512"]
+avx512 = ["magemath/avx512", "archmage/avx512", "magetypes/avx512"]
 # Use the standard library — most users want this. With `std` disabled
 # the crate falls back to `core + alloc` only, which is what no_std
 # wasm32 targets need.
-std = ["zenmetrics-abstractions/std", "zenmetrics-math/std", "serde_json/std", "zenpixels/std", "zenpixels-convert?/std"]
+std = ["magemath/std", "serde_json/std", "zenpixels/std", "zenpixels-convert?/std"]
 # Allocator-only build. `alloc` is implied — kept as a feature to
 # make intent explicit. no_std + alloc is the minimum target.
 alloc = []
@@ -46,22 +59,17 @@ __simd_equiv_test = []
 cvvdp-strip-parity-big = []
 
 [dependencies]
-zenmetrics-math = { path = "../zenmetrics-math", default-features = false }
-# Safe SIMD dispatch via capability tokens. Used by:
-#  - the pyramid 5-tap Gaussian SIMD port (Chunk 2 of the SIMD plan,
-#    `simd_pyramid.rs`),
-#  - vectorized transcendentals `vexp` / `vlog` / `vpow` via
-#    `zenmetrics-math` (`pow_midp_unchecked` ≈ 128 ULP / 1e-5 rel-err)
-#    used by the masking `safe_pow` calls.
+# Safe SIMD dispatch via capability tokens (`simd_pyramid.rs` + internal CVVDP
+# fused math kernels) and `magemath` for single-slice transcendentals.
 archmage = { workspace = true }
 magetypes = { workspace = true }
+magemath = { version = "0.1.1", default-features = false }
 # JSON parsing for vendored display_models.json / color_spaces.json
 # preset registry (src/presets.rs).
 serde_json = { version = "1", default-features = false, features = ["alloc"] }
 rayon = { version = "1.10", optional = true }
 zenpsy-api = { version = "0.1.0", default-features = false, features = ["implementer-helpers"], optional = true }
 zenpixels = { version = "0.6.0", default-features = false }
-zenmetrics-abstractions = { path = "../zenmetrics-abstractions", default-features = false }
 zenpixels-convert = { version = "0.6.1", default-features = false, optional = true }
 
 [dev-dependencies]
@@ -71,8 +79,9 @@ zenpsy-testkit = "0.1.0"
 # DEV-only: lets the bench disable the baseline SIMD token so the "scalar"
 # arm is real. Feature unification keeps this to test/bench builds.
 archmage = { workspace = true, features = ["testable_dispatch"] }
-# Corpus for parity tests (256² source + JPEG-q variants).
-zenmetrics-corpus = { workspace = true }
+# Corpus for parity tests (256² source + JPEG-q variants). Path-only so cargo
+# package strips it cleanly when tests/examples/benches are excluded.
+zenmetrics-corpus = { path = "../zenmetrics-corpus", default-features = false }
 # Used to decode the corpus PNG + JPEGs.
 image = { workspace = true, features = ["png", "jpeg"] }
 # examples/video_vs_ssim2.rs — cvvdp video vs fast-ssim2 per-frame
@@ -107,10 +116,10 @@ unreachable_pub = "warn"
 # The opt-in `avx512` feature cfg is used by archmage incant! dispatch in the
 # metric crates (previously each carried a crate-local [lints.rust] allow).
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("avx512"))'] }
-# existing unsafe debt (GPU device dispatch / FFI oracle / SIMD);
-# unsafe belongs in magetypes/archmage/disjointmut — treat this
-# allow as debt to remove, not a license.
-unsafe_code = "allow"
+# Library crate enforces `#![forbid(unsafe_code)]` in `src/lib.rs`; deny at
+# manifest level so only `examples/alloc_profile.rs`'s `GlobalAlloc` bench
+# harness can opt out locally.
+unsafe_code = "deny"
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

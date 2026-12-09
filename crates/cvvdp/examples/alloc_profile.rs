@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! Allocation profiler for cvvdp using a counting global
 //! allocator wrapper. Counts (alloc, free) calls + total bytes for
 //! a single `Cvvdp::score` invocation and a single

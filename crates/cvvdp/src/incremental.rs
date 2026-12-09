@@ -3,7 +3,7 @@
 //! Matches [`crate::Cvvdp::score_from_linear_planes`] to `< 1e-3 JOD` using the
 //! exact Burt-Adelson 5-tap Gaussian pyramid, Weber contrast bands, 32×32
 //! castleCSF LUT, 13-tap σ = 3 phase-uncertainty Gaussian blur, cross-channel
-//! masking (`zenmetrics_math::mask_fold_pool_into`), and 8×8-tiled spatial L2 +
+//! masking (`crate::math::mask_fold_pool_into`), and 8×8-tiled spatial L2 +
 //! band L4 + channel L4 Minkowski pooling.
 //!
 //! Because background luminance `L_bkg` and CSF sensitivity depend only on the
@@ -1223,7 +1223,7 @@ impl IncrementalRef {
                 let mut s_const = [0.0f32; 3];
                 for c in 0..3 {
                     let mut tmp = [0.0f32; 1];
-                    zenmetrics_math::gather_lerp_exp_into(
+                    crate::math::gather_lerp_exp_into(
                         &[log_l],
                         &rows_csf[c],
                         CSF_L_BKG_AXIS_MIN,
@@ -1260,7 +1260,7 @@ impl IncrementalRef {
                         log_l_row[x] = libm_log10f(exp_l[x].max(0.01));
                     }
                     for c in 0..3 {
-                        zenmetrics_math::gather_lerp_exp_into(
+                        crate::math::gather_lerp_exp_into(
                             &log_l_row[..bw],
                             &rows_csf[c],
                             CSF_L_BKG_AXIS_MIN,
@@ -1387,7 +1387,7 @@ fn libm_log10f(x: f32) -> f32 {
     #[cfg(not(feature = "std"))]
     {
         let mut out = [0.0f32; 1];
-        zenmetrics_math::vlog_into(&[x], &mut out);
+        crate::math::vlog_into(&[x], &mut out);
         out[0] * core::f32::consts::LOG10_E
     }
 }
@@ -1401,7 +1401,7 @@ fn powf_const(base: f32, exp: f32) -> f32 {
     #[cfg(not(feature = "std"))]
     {
         let mut out = [0.0f32; 1];
-        zenmetrics_math::vpow_into(&[base], &mut out, exp);
+        crate::math::vpow_into(&[base], &mut out, exp);
         out[0]
     }
 }
@@ -1646,7 +1646,7 @@ impl FrameWorkspace {
                     }
                 }
                 let [da, drg, dvy] = &mut self.d_out;
-                zenmetrics_math::mask_fold_pool_into(
+                crate::math::mask_fold_pool_into(
                     [&mut da[..bw], &mut drg[..bw], &mut dvy[..bw]],
                     [
                         &self.t_p[0][off..off + bw],
@@ -2534,7 +2534,7 @@ impl IncrementalState {
                         &self.scratch.t_p_row[2][..pw]
                     };
                     let [da, drg, dvy] = &mut self.scratch.d_out;
-                    zenmetrics_math::mask_fold_pool_into(
+                    crate::math::mask_fold_pool_into(
                         [&mut da[..pw], &mut drg[..pw], &mut dvy[..pw]],
                         [tp0, tp1, tp2],
                         [
