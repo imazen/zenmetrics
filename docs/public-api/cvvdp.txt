@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: cvvdp.txt 555 lines (supported surface) | cvvdp.features.txt 15 added (features: alloc,avx512,cvvdp-strip-parity-big,parallel,pixels,std,zenpsy) | cvvdp.internal.txt 41 lines (44 hidden + 0 excluded-feature)
+# files: cvvdp.txt 555 lines (supported surface) | cvvdp.features.txt 22 added (features: alloc,avx512,cvvdp-strip-parity-big,parallel,pixels,std,zenpsy) | cvvdp.internal.txt 42 lines (45 hidden + 0 excluded-feature)
 
 ## summary
 #
