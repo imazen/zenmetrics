@@ -2343,7 +2343,7 @@ impl Cvvdp {
     /// pyramid kernels ship (multi-day kernel work, see GPU notes),
     /// the same outer-walker geometry holds.
     ///
-    /// The [`crate::strip::mode_b_k_split`] / `mode_b_strip_h_at_level`
+    /// The `mode_b_k_split` / `mode_b_strip_h_at_level`
     /// helpers are wired but unused at the pool stage (the pool walker
     /// uses the simpler `body_at_k = (h_body >> k).max(1)` rule because
     /// the pool stage doesn't reflect-across-rows; it's a pure
@@ -2354,8 +2354,8 @@ impl Cvvdp {
     /// # Parameters
     ///
     /// * `strip_h_body` — strip body height at scale 0. Must be a
-    ///   positive power of two; see [`crate::strip::is_valid_strip_h_body`].
-    ///   Use [`crate::strip::STRIP_H_BODY_DEFAULT`] (512) when unsure.
+    ///   positive power of two.
+    ///   Use the default of 512 when unsure.
     pub fn score_strip(
         &mut self,
         ref_srgb: &[u8],

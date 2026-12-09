@@ -138,7 +138,7 @@ pub enum TempFilter {
     /// Sustained channels unchanged.
     HpTrans,
     /// `"grad_trans"`: transient channel's FIR is replaced by the
-    /// impulse template `[1, 0, −1, 0, …]` (r[0]=1, r[2]=−1 — an
+    /// impulse template `[1, 0, −1, 0, …]` (`r[0] = 1`, `r[2] = −1` — an
     /// asymmetric two-frame difference; no `irfft`/`fftshift` is
     /// applied). Sustained channels unchanged.
     GradTrans,
