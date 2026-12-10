@@ -112,7 +112,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let n: usize = args[4].parse()?;
     let fps: f32 = args.get(5).map(|s| s.parse()).transpose()?.unwrap_or(30.0);
     let reps: usize = args.get(6).map(|s| s.parse()).transpose()?.unwrap_or(3);
-    let (wu, hu) = (w as usize, h as usize);
+    let (wu, _hu) = (w as usize, h as usize);
 
     let mut run = move || -> f64 {
         match metric {

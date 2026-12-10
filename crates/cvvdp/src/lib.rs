@@ -103,6 +103,7 @@ mod color;
 mod csf;
 pub mod diffmap;
 mod masking;
+mod math;
 mod par;
 mod pipeline;
 mod pool;
@@ -120,13 +121,13 @@ mod scratch;
 #[doc(hidden)]
 pub mod __bench_math {
     pub fn vexp_into(xs: &[f32], out: &mut [f32]) {
-        zenmetrics_math::vexp_into(xs, out)
+        crate::math::vexp_into(xs, out)
     }
     pub fn vlog_into(xs: &[f32], out: &mut [f32]) {
-        zenmetrics_math::vlog_into(xs, out)
+        crate::math::vlog_into(xs, out)
     }
     pub fn vpow_into(xs: &[f32], out: &mut [f32], p: f32) {
-        zenmetrics_math::vpow_into(xs, out, p)
+        crate::math::vpow_into(xs, out, p)
     }
 }
 mod simd_pyramid;
@@ -248,29 +249,30 @@ pub mod __simd_equiv_test_api {
         p: f32,
         offset_pow_p: f32,
     ) {
-        zenmetrics_math::safe_pow_with_offset_into(xs, out, offset, p, offset_pow_p);
+        crate::math::safe_pow_with_offset_into(xs, out, offset, p, offset_pow_p);
     }
 
     /// `out[i] = exp(xs[i])` (magetypes `exp_midp_unchecked`).
     #[inline]
     pub fn vexp_into(xs: &[f32], out: &mut [f32]) {
-        zenmetrics_math::vexp_into(xs, out);
+        crate::math::vexp_into(xs, out);
     }
 
     /// `out[i] = ln(xs[i])` (magetypes `ln_midp_unchecked`, positive inputs).
     #[inline]
     pub fn vlog_into(xs: &[f32], out: &mut [f32]) {
-        zenmetrics_math::vlog_into(xs, out);
+        crate::math::vlog_into(xs, out);
     }
 
     /// `out[i] = xs[i]^p` (magetypes `pow_midp_unchecked`, positive inputs).
     #[inline]
     pub fn vpow_into(xs: &[f32], out: &mut [f32], p: f32) {
-        zenmetrics_math::vpow_into(xs, out, p);
+        crate::math::vpow_into(xs, out, p);
     }
 }
 
 /// Failure modes for `Cvvdp::*` and `VideoScorer::*`.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// Buffer length doesn't match `width × height × 3`.
@@ -315,6 +317,9 @@ pub enum Error {
     /// sample type per scorer instance (set by the first `push_*`
     /// call).
     MixedSampleTypes,
+    /// Input pixel format, color space, or orientation is unsupported
+    /// or cannot be converted to sRGB RGB8.
+    UnsupportedPixelFormat,
 }
 
 impl core::fmt::Display for Error {
@@ -346,6 +351,10 @@ impl core::fmt::Display for Error {
             Error::MixedSampleTypes => write!(
                 f,
                 "frame sample type differs from the first pushed frame's (one of u8/u16/f32 per VideoScorer)"
+            ),
+            Error::UnsupportedPixelFormat => write!(
+                f,
+                "unsupported pixel format, orientation, or color conversion"
             ),
         }
     }

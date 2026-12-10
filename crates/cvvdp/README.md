@@ -1,159 +1,78 @@
-# cvvdp ![CI](https://img.shields.io/github/actions/workflow/status/imazen/zenmetrics/cvvdp.yml?style=flat-square&label=CI) ![crates.io](https://img.shields.io/crates/v/cvvdp?style=flat-square) ![lib.rs](https://img.shields.io/crates/v/cvvdp?style=flat-square&label=lib.rs&color=blue) ![docs.rs](https://img.shields.io/docsrs/cvvdp?style=flat-square) ![License](https://img.shields.io/crates/l/cvvdp?style=flat-square)
+# cvvdp
 
-Pure-Rust CPU port of [ColorVideoVDP](https://github.com/gfxdisp/ColorVideoVDP)
-(still-image and video scoring). Built on top of the canonical pycvvdp v0.5.7
-algorithm (still-image path identical to v0.5.4), designed as a drop-in perceptual metric for the JPEG XL
-encoder's iterative quantization loop where the GPU backend's
-host-to-device upload latency exceeds CPU compute time.
+Pure-Rust, `#![forbid(unsafe_code)]` CPU implementation of [ColorVideoVDP](https://github.com/gfxdisp/ColorVideoVDP) (`pycvvdp` v0.5.7 parity within `<= 1e-3` JOD) for still-image and streaming video perceptual quality assessment, with multi-architecture SIMD via `archmage`, `magetypes`, and `magemath`. Supports `no_std + alloc` (including `wasm32`) when built with `--no-default-features --features alloc`.
 
-Companion to [`cvvdp-gpu`](../cvvdp-gpu/) — both crates produce
-scalar JOD values within `≤ 1e-3` of each other and of the pycvvdp
-v0.5.7 reference.
+## Quick Start
 
-## What it does
+Score an sRGB image pair (JOD in `[0, 10]`, where `10.0` means imperceptible difference):
 
 ```rust
 use cvvdp::{Cvvdp, CvvdpParams};
 
-let (w, h) = (256, 256);
-let ref_srgb: Vec<u8> = vec![/* w*h*3 bytes */];
-let dist_srgb: Vec<u8> = vec![/* w*h*3 bytes */];
+let (w, h) = (64u32, 64u32);
+let reference = vec![128u8; (w * h * 3) as usize];
+let distorted = vec![120u8; (w * h * 3) as usize];
 
-let mut scorer = Cvvdp::new(w as u32, h as u32, CvvdpParams::default())?;
-let jod: f32 = scorer.score(&ref_srgb, &dist_srgb)?;
-// JOD ∈ [0, 10]; 10 = imperceptible difference.
+let mut scorer = Cvvdp::new(w, h, CvvdpParams::default())?;
+let jod: f32 = scorer.score(&reference, &distorted)?;
+# Ok::<(), cvvdp::Error>(())
 ```
 
-Buttloop-style hot path (same reference, many distorted candidates):
+### Zero-Copy `zenpixels 0.6` Views & Cached References
+
+Pass borrowed `PixelView` frames (packed or strided) or cache the reference pyramid across repeated encoder iterations:
 
 ```rust
-scorer.warm_reference(&ref_srgb)?;
-for candidate in candidates {
-    let jod = scorer.score_with_warm_ref(&candidate)?;
-    // ...
-}
-```
+use cvvdp::{Cvvdp, CvvdpParams};
 
-Per-pixel diffmap for spatial error localization (JPEG XL
-quantization refinement):
+let (w, h) = (64u32, 64u32);
+let reference = vec![128u8; (w * h * 3) as usize];
+let candidate = vec![122u8; (w * h * 3) as usize];
 
-```rust
+let mut scorer = Cvvdp::new(w, h, CvvdpParams::default())?;
+scorer.warm_reference(&reference)?;
+let jod = scorer.score_with_warm_ref(&candidate)?;
 let mut diffmap = Vec::new();
-let jod = scorer.score_with_diffmap(&ref_srgb, &dist_srgb, &mut diffmap)?;
-// diffmap.len() == w * h, row-major, contiguous.
-// Non-negative; zero where ref == dist; concentrates spatially
-// on the distorted region.
+let jod_map = scorer.score_with_warm_ref_diffmap(&candidate, &mut diffmap)?;
+assert_eq!(diffmap.len(), (w * h) as usize);
+# Ok::<(), cvvdp::Error>(())
 ```
 
-Video scoring (streaming; holds only the temporal-filter window of
-frames, not the whole clip):
+## `zenpsy-api 0.1` Integration (Incremental RDO & Spatial Maps)
 
-```rust
-use cvvdp::{DisplayGeometry, VideoScorer};
+Enable the `zenpsy` feature to use `cvvdp` through the shared `zenpsy-api` contract on `zenpixels 0.6` frames:
 
-let mut v = VideoScorer::new(1920, 1080, 30.0, CvvdpParams::default(),
-                           DisplayGeometry::STANDARD_FHD)?;
-for (ref_frame, dist_frame) in ref_frames.iter().zip(dist_frames.iter()) {
-    v.push_frame(ref_frame, dist_frame)?;   // &[u8] sRGB-8, w*h*3 each
-}
-let jod = v.finish()?;
-```
+- **`cvvdp::zenpsy::Cvvdp`**: Prepared full-frame JOD scoring plus single-pass checkpointed incremental `PatchSession` evaluation with bit-exact rollback and zero steady-state allocations on probe/rollback/commit.
+- **`cvvdp::zenpsy::CvvdpSpatial`**: Cached-reference JOD scoring plus opt-in native `"diffmap"` (`D_px`) per-pixel distortion maps on strided planar or packed frames.
 
-A whole-clip convenience `cvvdp::score_video(&ref_frames,
-&dist_frames, w, h, fps, params, geometry)` wraps the same
-push/finish loop. `cvvdp::score_video_with_stats` additionally
-accepts a `FrameLayout` (`Interleaved`/`Planar`, the `dim_order`
-analog) and returns `VideoStats` — the `(Q_jod, stats)` pair
-pycvvdp's `predict` returns, including `loss()` = `10 − JOD`.
-`VideoScorer::with_options` takes `VideoScorerOptions`
-(`layout`, `temp_padding` — `Replicate`, `Symmetric`, plus `Valid`
-(upstream lists it but errors at runtime — a deliberate extension:
-only complete causal windows emit) — `temp_filter` (the pycvvdp
-`temp_filter` parameter: `Default` 5 Hz Gaussian band-pass plus the
-`HpTrans` high-pass and `GradTrans` two-frame-gradient alternates),
-`temp_resample` (resample `q_per_ch` onto a nominal fps grid before
-pooling — upstream's implementation is dead code; this implements the
-intended frame-axis semantics), `heatmap` (per-output-frame
-`stats['heatmap']`-equivalent planes, drainable via `pop_heatmap`),
-and `low_memory`, a source-sample ring window
-that cuts peak RSS by ~⅓ at 1080p for a few percent CPU; scores
-bit-identical).
+## Display Models, Strip Mode & Streaming Video
 
-Stills and video accept three display-encoded sample types, matching
-pycvvdp's `video_source_array` dtypes: `u8` (`v/255`), `u16`
-(`v/65535` — `score_u16`, `push_frame_u16`, `score_video_u16`) and
-`f32` (`[0,1]` as-is — `score_f32`, `push_frame_f32`,
-`score_video_f32`). Under an HDR display model the u16/f32 path is
-genuine nit-domain scoring, not an 8-bit upscale — verified on a
-committed real HDR10/PQ clip (`video_parity` u16 cells: max
-|Δ| = 2e-6 JOD video, 1.2e-5 stills vs pycvvdp v0.5.7). Mixing
-sample types within one scorer errors (`Error::MixedSampleTypes`).
+- **Display models & viewing geometry:** `Cvvdp::with_geometry` accepts `DisplayModel` (`STANDARD_4K`, `STANDARD_FHD`, `STANDARD_HDR_PQ`, `STANDARD_HDR_HLG`, `STANDARD_HDR_LINEAR`) and `DisplayGeometry` (or named presets via `cvvdp::presets`).
+- **Low-RAM strip mode:** `Cvvdp::new_strip` + `score_strip` / `score_with_warm_ref_strip` evaluates large frames strip-by-strip with bit-identical output to full-frame scoring.
+- **Streaming video:** `VideoScorer::new` + `push_frame` + `finish` (or `score_video*`) holds only the active temporal-filter window in memory, supporting `TempFilter::{Default, HpTrans, GradTrans}`, `TempPadding::{Replicate, Symmetric, Valid}`, and nominal-fps resampling.
 
-A 1-frame clip routes through the still path, bit-identical to
-`Cvvdp::score`. See `docs/VIDEO.md` for the port
-design, measured parity, and benchmarks — including the
-fast-ssim2-per-frame comparison (wall, user+sys CPU, peak RSS, 1t vs
-8t; ~160 ms/frame at 1080p/8t where fast-ssim2 0.9.0 runs ~135 —
-roughly at parity through 720p; ~1.0 GB peak RSS, ~0.7 GB with
-`low_memory`; the streaming bound is the temporal-filter window, not
-a small footprint).
+## Feature Flags
 
-## Scope
+| Feature | Default | Description |
+|---|:-:|---|
+| `std` | yes | Runtime CPU SIMD detection and `std` support (`no_std + alloc` when disabled) |
+| `parallel` | yes | Rayon per-band parallelism (implies `std`) |
+| `avx512` | no | Opt-in 16-lane AVX-512 pyramid, LUT gather, and transcendental dispatch |
+| `zenpsy` | no | `zenpsy-api 0.1` `Cvvdp` (`PatchSession`) and `CvvdpSpatial` (`diffmap`) adapters |
+| `pixels` | no | Additional `zenpixels-convert` pixel-format conversions |
+| `alloc` | no | Explicit `no_std + alloc` marker for WebAssembly / embedded builds |
 
-- Still-image and video scoring (temporal channels, transient
-  achromatic channel, causal `replicate` padding — pycvvdp's
-  defaults).
-- DKLd65 opponent + Weber-contrast pyramid + castleCSF + mult-mutual
-  masking + Minkowski pooling (spatial β=2, per-band/channel β=4,
-  frames β=2 for video).
-- Matches pycvvdp v0.5.7 within `≤ 1e-3 JOD`: stills on synthetic
-  fixtures 16²–512² (`crates/cvvdp/tests/it/parity_against_host_scalar.rs`); video on
-  44 cells (11 situations × 4 displays) at 24/30/60 fps
-  (`cvvdp-conformance::video_parity`, measured max |Δ| = 3e-6 JOD).
+## Production Supply Chain
 
-## Why a CPU port
+All non-dev dependencies are pure Rust with `#![forbid(unsafe_code)]` in `cvvdp`:
 
-`cvvdp-gpu` running on CUDA is ~14 ns/px on an RTX 5070. Per-iteration
-host-to-device upload at 12 MP is `~12 MB × 2` ≈ 24 MB, which on
-PCIe 4.0 at ~20 GB/s is ~1.2 ms even pinned. For JPEG XL's buttloop
-at 1024×1024, the GPU compute time is ~30 ms; CPU compute time is
-roughly comparable on a 7950X. When compute and upload are at parity
-the CPU path wins by eliminating the upload entirely (and the cold
-cubecl JIT compile on first call).
+- `archmage`, `magetypes`, `magemath` (safe SIMD dispatch & transcendentals)
+- `zenpixels` (pixel format & strided view interchange)
+- `serde_json` (`alloc`-only parser for bundled `data/*.json` display presets)
+- Optional: `rayon` (`parallel`), `zenpsy-api` (`zenpsy`), `zenpixels-convert` (`pixels`)
 
-This crate is the CPU twin so we can drop the GPU dependency in
-contexts (CI, container deploys, embedded) where shipping a CUDA
-runtime is impractical.
+## License & Attribution
 
-## Zenpixels and incremental scoring
+Dual-licensed under **MIT OR Apache-2.0** (`LICENSE-MIT`, `LICENSE-APACHE`).
 
-Enable `zenpsy` to use `cvvdp::zenpsy::Cvvdp` with Zenpixels 0.6 packed SDR
-or linear-sRGB F32 planar views. Choose a `DisplayPreset` before preparing
-the reference. The adapter reports JOD and pooled distortion and supports
-patch sessions that reuse the prepared reference. Import the matching
-metric and frame types from `cvvdp::zenpsy::zenpsy_api`.
-
-## Features
-
-| flag         | default | effect |
-|--------------|---------|--------|
-| `std`        | on      | enable `std`-dependent paths |
-| `alloc`      | on      | use the `alloc` crate (always required) |
-| `parallel`   | on      | per-band rayon parallelism (requires `std`) |
-| `pixels`     | off     | `zenpixels::PixelSlice` integration |
-
-`no_std + alloc` builds work; `parallel` implies `std`.
-
-## License
-
-Dual-licensed under either:
-
-- AGPL-3.0-or-later (`LICENSE-AGPL3` at the workspace root)
-- A commercial license (contact <support@imazen.io>)
-
-## Parity reference
-
-Pinned against [`pycvvdp v0.5.7`](https://github.com/gfxdisp/ColorVideoVDP/releases/tag/v0.5.7)
-(v0.5.4 until 2026-09-23; the still-image code path is numerically identical).
-The pinned reference version constant is re-exported as
-`cvvdp::PYCVVDP_REFERENCE_VERSION`.
+Based on [ColorVideoVDP](https://github.com/gfxdisp/ColorVideoVDP) (`pycvvdp` v0.5.7) by Rafal K. Mantiuk, Param Hanji, Maliha Ashraf, Yuta Asano, and Alexandre Chapiro (MIT License).

@@ -1,13 +1,13 @@
 #![cfg(feature = "zenpsy")]
 
 use cvvdp::display::DisplayPreset;
-use cvvdp::zenpsy::{Cvvdp, DISTORTION_KEY, SCORE_KEY};
+use cvvdp::zenpsy::{Cvvdp, CvvdpSpatial, DISTORTION_KEY, MAP_KEY, SCORE_KEY};
 use zenpsy_api::zenpixels::{
-    ColorSpace, PixelRect, PlanarView, PlaneFormat, PlaneRole, PlaneView, SampleType,
+    ColorSpace, PixelRect, PlanarView, PlaneFormat, PlaneRole, PlaneView, SampleStride, SampleType,
 };
 use zenpsy_api::{
     DynPrepareReference, Erased, ErrorKind, EvalOpts, Evaluation, FrameView, MetricError,
-    PatchDecision, PatchSession, fail, prepare_reference,
+    PatchDecision, PatchSession, WarmReference, fail, prepare_reference,
 };
 use zenpsy_testkit::{
     MetricProfile, assert_conformance, check_metric, check_prepared, check_prepared_erased,
@@ -40,6 +40,89 @@ fn mk_frame(buf: &[Vec<f32>; 3], w: u32, h: u32) -> FrameView<'_> {
             .unwrap()
             .with_color(ColorSpace::LINEAR_SRGB),
     )
+}
+
+#[test]
+fn spatial_adapter_matches_native_map_and_score_with_strided_candidates() {
+    let (w, h) = (67usize, 55usize);
+    let reference: [Vec<f32>; 3] = core::array::from_fn(|channel| {
+        (0..w * h)
+            .map(|i| ((i * 43 + channel * 59) % 251) as f32 / 255.0)
+            .collect()
+    });
+    let mut distorted = reference.clone();
+    for plane in &mut distorted {
+        for y in 13..33 {
+            plane[y * w + 7..y * w + 24].fill(0.8);
+        }
+    }
+
+    let stride = w + 7;
+    let padded: [Vec<f32>; 3] = core::array::from_fn(|channel| {
+        let mut out = vec![f32::NAN; stride * (h - 1) + w];
+        for y in 0..h {
+            out[y * stride..y * stride + w]
+                .copy_from_slice(&distorted[channel][y * w..(y + 1) * w]);
+        }
+        out
+    });
+    let planes = core::array::from_fn::<_, 3, _>(|c| {
+        PlaneView::from_samples_strided(
+            &padded[c],
+            w as u32,
+            h as u32,
+            SampleStride(stride),
+            PlaneFormat::new(
+                [PlaneRole::R, PlaneRole::G, PlaneRole::B][c],
+                SampleType::F32,
+            ),
+        )
+        .unwrap()
+    });
+    let candidate = FrameView::from(
+        PlanarView::new(w as u32, h as u32, &planes)
+            .unwrap()
+            .with_color(ColorSpace::LINEAR_SRGB),
+    );
+
+    let mut native = cvvdp::Cvvdp::new(w as u32, h as u32, cvvdp::CvvdpParams::default()).unwrap();
+    let mut expected = Vec::new();
+    let jod = native
+        .score_from_linear_planes_with_diffmap(
+            &reference[0],
+            &reference[1],
+            &reference[2],
+            &distorted[0],
+            &distorted[1],
+            &distorted[2],
+            w,
+            &mut expected,
+        )
+        .unwrap();
+
+    let source = mk_frame(&reference, w as u32, h as u32);
+    let mut prepared =
+        prepare_reference(&CvvdpSpatial::default(), &source, EvalOpts::new()).unwrap();
+    let score_only = prepared.score(&candidate, EvalOpts::new()).unwrap();
+    assert!(score_only.maps().next().is_none());
+    assert_eq!(
+        score_only.scores().next().unwrap().value.to_bits(),
+        f64::from(jod).to_bits()
+    );
+    prepared
+        .with_evaluation(&candidate, EvalOpts::new().with_map(MAP_KEY), &mut |eval| {
+            assert_eq!(
+                eval.primary_score().unwrap().value.to_bits(),
+                f64::from(jod).to_bits()
+            );
+            let map = eval.map(MAP_KEY).unwrap();
+            for (y, row) in expected.chunks_exact(w).enumerate() {
+                let got = map.f32_row(y as u32).unwrap();
+                assert!(got.iter().zip(row).all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+            Ok(())
+        })
+        .unwrap();
 }
 
 #[test]
@@ -296,5 +379,180 @@ fn cvvdp_try_patch_allocates_zero_and_rolls_back_bit_exact() {
             ))
             .unwrap(),
         PatchDecision::Commit
+    );
+}
+
+#[test]
+fn spatial_adapter_independent_strides_and_lending_allocate_zero() {
+    let (w, h) = (67usize, 55usize);
+    let reference: [Vec<f32>; 3] = core::array::from_fn(|c| {
+        (0..w * h)
+            .map(|i| ((i * 37 + c * 71) % 251) as f32 / 255.0)
+            .collect()
+    });
+    let mut distorted = reference.clone();
+    for plane in &mut distorted {
+        for y in 10..34 {
+            plane[y * w + 8..y * w + 28].fill(0.75);
+        }
+    }
+
+    let strides = [w + 3, w + 7, w + 13];
+    let make_strided = |src: &[Vec<f32>; 3]| -> [Vec<f32>; 3] {
+        core::array::from_fn(|c| {
+            let mut out = vec![f32::NAN; strides[c] * (h - 1) + w];
+            for y in 0..h {
+                out[y * strides[c]..y * strides[c] + w]
+                    .copy_from_slice(&src[c][y * w..(y + 1) * w]);
+            }
+            out
+        })
+    };
+    let r_strided = make_strided(&reference);
+    let d_strided = make_strided(&distorted);
+
+    fn as_frame<'a>(
+        buf: &'a [Vec<f32>; 3],
+        w: usize,
+        h: usize,
+        strides: [usize; 3],
+    ) -> FrameView<'a> {
+        let planes = core::array::from_fn::<_, 3, _>(|c| {
+            PlaneView::from_samples_strided(
+                &buf[c],
+                w as u32,
+                h as u32,
+                SampleStride(strides[c]),
+                PlaneFormat::new(
+                    [PlaneRole::R, PlaneRole::G, PlaneRole::B][c],
+                    SampleType::F32,
+                ),
+            )
+            .unwrap()
+        });
+        FrameView::from(
+            PlanarView::new(w as u32, h as u32, &planes)
+                .unwrap()
+                .with_color(ColorSpace::LINEAR_SRGB),
+        )
+    }
+    let ref_frame = as_frame(&r_strided, w, h, strides);
+    let cand_frame = as_frame(&d_strided, w, h, strides);
+
+    let mut native = cvvdp::Cvvdp::new(w as u32, h as u32, cvvdp::CvvdpParams::default()).unwrap();
+    let mut expected_map = Vec::new();
+    let expected_jod = native
+        .score_from_linear_planes_with_diffmap(
+            &reference[0],
+            &reference[1],
+            &reference[2],
+            &distorted[0],
+            &distorted[1],
+            &distorted[2],
+            w,
+            &mut expected_map,
+        )
+        .unwrap();
+
+    let metric = CvvdpSpatial::default();
+    assert!(zenpsy_api::PrepareReference::reference_memory(&metric, w as u32, h as u32).is_some());
+    let mut prepared = prepare_reference(&metric, &ref_frame, EvalOpts::new()).unwrap();
+
+    // Warm up candidate & diffmap scratch, capture lent map pointer.
+    let mut lent_ptr = 0usize;
+    #[allow(unused_mut)]
+    let mut run_checks = || {
+        prepared
+            .with_evaluation(&cand_frame, EvalOpts::new().with_map(MAP_KEY), &mut |ev| {
+                assert_eq!(
+                    ev.primary_score().unwrap().value.to_bits(),
+                    f64::from(expected_jod).to_bits()
+                );
+                let map = ev.map(MAP_KEY).unwrap();
+                lent_ptr = map.f32_row(0).unwrap().as_ptr() as usize;
+                for (y, row) in expected_map.chunks_exact(w).enumerate() {
+                    let got = map.f32_row(y as u32).unwrap();
+                    assert!(got.iter().zip(row).all(|(a, b)| a.to_bits() == b.to_bits()));
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let score_alloc = allocation_counter::measure(|| {
+            prepared
+                .with_evaluation(&cand_frame, EvalOpts::new(), &mut |ev| {
+                    assert_eq!(
+                        ev.primary_score().unwrap().value.to_bits(),
+                        f64::from(expected_jod).to_bits()
+                    );
+                    assert!(ev.map(MAP_KEY).is_none());
+                    Ok(())
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            score_alloc.count_total, 0,
+            "PreparedCvvdpSpatial score-only allocated {:?}",
+            score_alloc
+        );
+
+        let map_alloc = allocation_counter::measure(|| {
+            prepared
+                .with_evaluation(&cand_frame, EvalOpts::new().with_map(MAP_KEY), &mut |ev| {
+                    let map = ev.map(MAP_KEY).unwrap();
+                    assert_eq!(map.f32_row(0).unwrap().as_ptr() as usize, lent_ptr);
+                    Ok(())
+                })
+                .unwrap();
+        });
+        assert_eq!(
+            map_alloc.count_total, 0,
+            "PreparedCvvdpSpatial with_evaluation(diffmap) allocated {:?}",
+            map_alloc
+        );
+
+        // release_scratch frees candidate buffers while preserving warm ref.
+        prepared.release_scratch();
+        let after = prepared.score(&cand_frame, EvalOpts::new()).unwrap();
+        assert_eq!(
+            after.scores().next().unwrap().value.to_bits(),
+            f64::from(expected_jod).to_bits()
+        );
+    };
+
+    // Execute on a 1-thread pool when rayon is enabled so thread-local
+    // allocation counting observes the exact serial path without worker-pool noise.
+    #[cfg(feature = "parallel")]
+    {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        pool.install(run_checks);
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        run_checks();
+    }
+
+    // Also verify incremental PreparedCvvdp handles independent strides zero-copy & 0-alloc.
+    let inc_metric = Cvvdp::default();
+    let mut inc_prepared = prepare_reference(&inc_metric, &ref_frame, EvalOpts::new()).unwrap();
+    inc_prepared
+        .with_evaluation(&cand_frame, EvalOpts::new(), &mut |_| Ok(()))
+        .unwrap();
+    let inc_alloc = allocation_counter::measure(|| {
+        inc_prepared
+            .with_evaluation(&cand_frame, EvalOpts::new(), &mut |ev| {
+                assert!(ev.score(SCORE_KEY).is_some());
+                assert!(ev.score(DISTORTION_KEY).is_some());
+                Ok(())
+            })
+            .unwrap();
+    });
+    assert_eq!(
+        inc_alloc.count_total, 0,
+        "PreparedCvvdp independent-stride evaluation allocated {:?}",
+        inc_alloc
     );
 }

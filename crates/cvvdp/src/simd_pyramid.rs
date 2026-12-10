@@ -420,6 +420,7 @@ fn reduce_fused_inner(
     sh: usize,
     dw: usize,
     dh: usize,
+    serial_scratch: &mut Vec<f32>,
     dst: &mut [f32],
 ) {
     let k = GAUSS5;
@@ -432,11 +433,13 @@ fn reduce_fused_inner(
     debug_assert_eq!(dst.len(), dw * dh);
     let n_groups_v = sw / 16;
     let n_groups_h = dw / 16;
-    crate::par::map_rows(dst, dw, |y0, dst| {
+    let p_len = dw + 24;
+    crate::par::map_rows_scratch(dst, dw, serial_scratch, sw + 2 * p_len, |y0, dst, buf| {
         let band_dh = dst.len() / dw;
-        let mut vrow = alloc::vec![0.0f32; sw];
-        let mut pe = alloc::vec![0.0f32; dw + 24];
-        let mut po = alloc::vec![0.0f32; dw + 24];
+        let (vrow, rest) = buf.split_at_mut(sw);
+        let (pe, po) = rest.split_at_mut(p_len);
+        pe.fill(0.0);
+        po.fill(0.0);
         for dy_l in 0..band_dh {
             let dy = y0 + dy_l;
             let cy = 2 * dy as isize;
@@ -595,6 +598,7 @@ fn reduce_fused_inner(
     sh: usize,
     dw: usize,
     dh: usize,
+    serial_scratch: &mut Vec<f32>,
     dst: &mut [f32],
 ) {
     let k = GAUSS5;
@@ -607,11 +611,13 @@ fn reduce_fused_inner(
     debug_assert_eq!(dst.len(), dw * dh);
     let n_groups_v = sw / 8;
     let n_groups_h = dw / 8;
-    crate::par::map_rows(dst, dw, |y0, dst| {
+    let p_len = dw + 16;
+    crate::par::map_rows_scratch(dst, dw, serial_scratch, sw + 2 * p_len, |y0, dst, buf| {
         let band_dh = dst.len() / dw;
-        let mut vrow = alloc::vec![0.0f32; sw];
-        let mut pe = alloc::vec![0.0f32; dw + 16];
-        let mut po = alloc::vec![0.0f32; dw + 16];
+        let (vrow, rest) = buf.split_at_mut(sw);
+        let (pe, po) = rest.split_at_mut(p_len);
+        pe.fill(0.0);
+        po.fill(0.0);
         for dy_l in 0..band_dh {
             let dy = y0 + dy_l;
             let cy = 2 * dy as isize;
@@ -770,11 +776,12 @@ pub(crate) fn reduce_fused_pass(
     sh: usize,
     dw: usize,
     dh: usize,
+    serial_scratch: &mut Vec<f32>,
     dst: &mut [f32],
 ) {
     debug_assert_eq!(dst.len(), dw * dh);
     archmage::attuned!(
-        reduce_fused_inner(src, sw, sh, dw, dh, dst),
+        reduce_fused_inner(src, sw, sh, dw, dh, serial_scratch, dst),
         [_v4x(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
     );
 }
@@ -1394,14 +1401,14 @@ fn expand_fused_inner(
                     let ra = (y0 + y_l) * out_w;
                     let rb = (y0 + y_l + 1) * out_w;
                     h_expand(re, &mut orow[..out_w]);
-                    zenmetrics_math::vweber_band_nolog_into(
+                    crate::math::vweber_band_nolog_into(
                         &mut dst[y_l * out_w..(y_l + 1) * out_w],
                         &fine[ra..ra + out_w],
                         &orow[..out_w],
                         &lexp[ra..ra + out_w],
                     );
                     h_expand(ro, &mut orow[..out_w]);
-                    zenmetrics_math::vweber_band_nolog_into(
+                    crate::math::vweber_band_nolog_into(
                         &mut dst[(y_l + 1) * out_w..(y_l + 2) * out_w],
                         &fine[rb..rb + out_w],
                         &orow[..out_w],
@@ -1441,7 +1448,7 @@ fn expand_fused_inner(
                 if let Some((fine, lexp)) = weber {
                     let ra = (y0 + y_l) * out_w;
                     h_expand(re, &mut orow[..out_w]);
-                    zenmetrics_math::vweber_band_nolog_into(
+                    crate::math::vweber_band_nolog_into(
                         &mut dst[y_l * out_w..(y_l + 1) * out_w],
                         &fine[ra..ra + out_w],
                         &orow[..out_w],
@@ -1600,14 +1607,14 @@ fn expand_fused_inner(
                     let ra = (y0 + y_l) * out_w;
                     let rb = (y0 + y_l + 1) * out_w;
                     h_expand(re, &mut orow[..out_w]);
-                    zenmetrics_math::vweber_band_nolog_into(
+                    crate::math::vweber_band_nolog_into(
                         &mut dst[y_l * out_w..(y_l + 1) * out_w],
                         &fine[ra..ra + out_w],
                         &orow[..out_w],
                         &lexp[ra..ra + out_w],
                     );
                     h_expand(ro, &mut orow[..out_w]);
-                    zenmetrics_math::vweber_band_nolog_into(
+                    crate::math::vweber_band_nolog_into(
                         &mut dst[(y_l + 1) * out_w..(y_l + 2) * out_w],
                         &fine[rb..rb + out_w],
                         &orow[..out_w],
@@ -1644,7 +1651,7 @@ fn expand_fused_inner(
                 if let Some((fine, lexp)) = weber {
                     let ra = (y0 + y_l) * out_w;
                     h_expand(re, &mut orow[..out_w]);
-                    zenmetrics_math::vweber_band_nolog_into(
+                    crate::math::vweber_band_nolog_into(
                         &mut dst[y_l * out_w..(y_l + 1) * out_w],
                         &fine[ra..ra + out_w],
                         &orow[..out_w],
@@ -2666,7 +2673,7 @@ pub(crate) fn pu_blur_fused_scaled(
 
 /// [`pu_blur_fused_scaled`] variant whose h-pass reads
 /// `min(|src_a[i]|, |src_b[i]|)` (identical op order to
-/// `zenmetrics_math::vmin_abs_into`) instead of a materialized
+/// `crate::math::vmin_abs_into`) instead of a materialized
 /// plane — the mutual-masking path's `m_mm` intermediate is never
 /// written or read back. Bit-identical to `vmin_abs_into` +
 /// `pu_blur_horizontal_pass` + `pu_blur_vertical_pass_scaled`.
@@ -2965,7 +2972,8 @@ mod tests {
             let mut want = Vec::new();
             let (dw, dh) = crate::kernels::pyramid::gausspyr_reduce_scalar(&src, sw, sh, &mut want);
             let mut got = alloc::vec![0.0_f32; dw * dh];
-            reduce_fused_pass(&src, sw, sh, dw, dh, &mut got);
+            let mut scratch = Vec::new();
+            reduce_fused_pass(&src, sw, sh, dw, dh, &mut scratch, &mut got);
             for i in 0..want.len() {
                 assert!(
                     (want[i] - got[i]).abs() < 1e-5,
@@ -3105,7 +3113,7 @@ mod tests {
             let mut rowbuf: Vec<f32> = Vec::new();
             expand_fused_pass(&src, sw, sh, ow, oh, &mut rowbuf, &mut e);
             let mut want = alloc::vec![0.0_f32; ow * oh];
-            zenmetrics_math::vweber_band_nolog_into(&mut want, &fine, &e, &exp_l);
+            crate::math::vweber_band_nolog_into(&mut want, &fine, &e, &exp_l);
             let mut rowbuf2: Vec<f32> = Vec::new();
             let mut got = alloc::vec![0.0_f32; ow * oh];
             expand_fused_weber_pass(&src, sw, sh, ow, oh, &fine, &exp_l, &mut rowbuf2, &mut got);

@@ -19,6 +19,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
+use crate::diffmap::DiffmapAccum;
 use crate::pyramid::{PyramidScratch, WeberPyramid, WeberPyramidCache};
 
 /// Per-band workspace owned by `Scratch`. Each band index in
@@ -184,6 +185,15 @@ pub(crate) struct Scratch {
     // Full-mode `Scratch::new` doesn't pay the strip allocator's
     // cost.
     pub strip_band_ws: Option<Vec<StripBandWorkspace>>,
+    // Per-band pooled scores reused across calls (length = n_levels).
+    pub q_per_ch: Vec<[f32; 3]>,
+    // Lazy reusable diffmap accumulator + output plane (zero capacity unless
+    // a diffmap is explicitly requested).
+    pub diffmap_accum: DiffmapAccum,
+    pub diffmap_out: Vec<f32>,
+    // Lazy single-row conversion buffer for `Cvvdp::score_pixels`.
+    #[cfg(feature = "pixels")]
+    pub pixel_row_buf: Vec<u8>,
 }
 
 impl Scratch {
@@ -250,6 +260,11 @@ impl Scratch {
             ],
             band_ws: Vec::new(),
             strip_band_ws: None,
+            q_per_ch: Vec::with_capacity(n_levels),
+            diffmap_accum: DiffmapAccum::default(),
+            diffmap_out: Vec::new(),
+            #[cfg(feature = "pixels")]
+            pixel_row_buf: Vec::new(),
         }
     }
 
@@ -312,6 +327,11 @@ impl Scratch {
             ],
             band_ws: Vec::new(),
             strip_band_ws: None,
+            q_per_ch: Vec::with_capacity(n_levels),
+            diffmap_accum: DiffmapAccum::default(),
+            diffmap_out: Vec::new(),
+            #[cfg(feature = "pixels")]
+            pixel_row_buf: Vec::new(),
         }
     }
 
@@ -339,6 +359,34 @@ impl Scratch {
         let slots = self.strip_band_ws.as_mut().unwrap();
         while slots.len() < k_split {
             slots.push(StripBandWorkspace::default());
+        }
+    }
+
+    /// Release candidate-side and diagnostic scratch while preserving
+    /// any cached warm reference (`ref_*` and `weber_ref`).
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn release_candidate_scratch(&mut self) {
+        self.dist_a = Vec::new();
+        self.dist_rg = Vec::new();
+        self.dist_vy = Vec::new();
+        self.weber_dist = [
+            WeberPyramid::empty(),
+            WeberPyramid::empty(),
+            WeberPyramid::empty(),
+        ];
+        self.weber_cache_dist = [
+            WeberPyramidCache::default(),
+            WeberPyramidCache::default(),
+            WeberPyramidCache::default(),
+        ];
+        self.band_ws = Vec::new();
+        self.strip_band_ws = None;
+        self.q_per_ch = Vec::new();
+        self.diffmap_accum = DiffmapAccum::default();
+        self.diffmap_out = Vec::new();
+        #[cfg(feature = "pixels")]
+        {
+            self.pixel_row_buf = Vec::new();
         }
     }
 }

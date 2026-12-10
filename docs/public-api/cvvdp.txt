@@ -6,7 +6,7 @@
 # impls omitted; re-export duplicates annotated `[also: path]`.
 # DO NOT EDIT BY HAND — commit regenerated changes with the code.
 #
-# files: cvvdp.txt 555 lines (supported surface) | cvvdp.features.txt 15 added (features: alloc,avx512,cvvdp-strip-parity-big,parallel,pixels,std,zenpsy) | cvvdp.internal.txt 41 lines (44 hidden + 0 excluded-feature)
+# files: cvvdp.txt 550 lines (supported surface) | cvvdp.features.txt 21 added (features: alloc,avx512,cvvdp-strip-parity-big,parallel,pixels,std,zenpsy) | cvvdp.internal.txt 42 lines (45 hidden + 0 excluded-feature)
 
 ## summary
 #
@@ -14,15 +14,15 @@
 #   pub types (struct/enum/trait/alias)        42
 #   pub consts/statics                        150
 #   free functions                             48
-#   inherent methods                           97
+#   inherent methods                           98
 #   struct fields                              86
-#   enum variants                              97
-#   trait roster entries (type × trait)       185
+#   enum variants                              98
+#   trait roster entries (type × trait)       117
 #   auto-trait-complete types                  32
 #   auto-trait exceptions                       1
 #
 # per-module pub lines:
-#   (root)                          135
+#   (root)                          137
 #   diffmap                           6
 #   display                          52
 #   host_scalar                       2
@@ -31,7 +31,7 @@
 #   params                          201
 #   presets                           1
 
-## items (520 lines)
+## items (522 lines)
 
 pub mod cvvdp
 pub mod diffmap
@@ -39,7 +39,7 @@ pub mod diffmap
 pub diffmap::CvvdpDiffmap::height: u32
 pub diffmap::CvvdpDiffmap::jod: f32
 pub diffmap::CvvdpDiffmap::width: u32
-pub fn diffmap::CvvdpDiffmap::geometry(&self) -> zenmetrics_abstractions::map::MapGeometry
+pub fn diffmap::CvvdpDiffmap::into_map(self) -> alloc::vec::Vec<f32>
 pub fn diffmap::CvvdpDiffmap::map(&self) -> &[f32]
 pub mod display
 pub display::CvvdpDisplay::Custom(display::CustomDisplay)
@@ -382,7 +382,7 @@ pub fn params::pq_eotf_scalar(f32) -> f32
 pub fn params::srgb_eotf_scalar(f32) -> f32
 pub mod presets
 pub fn presets::list_presets() -> &'static [&'static str]
-pub enum Error
+#[non_exhaustive] pub enum Error
 pub Error::DimensionMismatch
 pub Error::DimensionMismatch::expected: usize
 pub Error::DimensionMismatch::got: usize
@@ -399,6 +399,7 @@ pub Error::PlaneShapeMismatch::got: usize
 pub Error::TooShortForFilter
 pub Error::TooShortForFilter::filter_len: usize
 pub Error::TooShortForFilter::frames: usize
+pub Error::UnsupportedPixelFormat
 pub enum FrameLayout
 pub FrameLayout::Interleaved
 pub FrameLayout::Planar
@@ -415,6 +416,7 @@ pub TempPadding::Symmetric
 pub TempPadding::Valid
 pub struct Cvvdp
 pub fn Cvvdp::drop_warm_reference(&mut self)
+pub fn Cvvdp::geometry(&self) -> params::DisplayGeometry
 pub fn Cvvdp::has_reference(&self) -> bool
 pub fn Cvvdp::height(&self) -> u32
 pub fn Cvvdp::new(u32, u32, params::CvvdpParams) -> Result<Self>
@@ -554,41 +556,34 @@ pub fn score_video_with_stats<F: core::convert::AsRef<[u8]>>(&[F], &[F], u32, u3
 pub fn video_filter_len(f32) -> usize
 pub type Result<T> = core::result::Result<T, Error>
 
-## trait impls (33 types)
+## trait impls (26 types)
 
-Cvvdp: Forget, Move, zenmetrics_abstractions::metric::Metric
-Error: Clone, Debug, Display, Eq, Error, Forget, Move, PartialEq
-FrameLayout: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-TempFilter: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-TempPadding: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-VideoScorer: Forget, Move
-VideoScorerOptions: Clone, Copy, Debug, Default, Forget, Move, PartialEq
-VideoStats: Clone, Debug, Forget, Move
-diffmap::CvvdpDiffmap: Forget, Move, zenmetrics_abstractions::eval::Evaluation
-display::CustomDisplay: Clone, Debug, Forget, Move, PartialEq
-display::CvvdpDisplay: Clone, Debug, Display, Forget, From<display::CustomDisplay>, From<display::DisplayPreset>, FromStr, Move, PartialEq
-display::DisplayError: Clone, Debug, Display, Eq, Error, Forget, Move, PartialEq
-display::DisplayPreset: Clone, Copy, Debug, Display, Eq, Forget, FromStr, Hash, Move, Ord, PartialEq, PartialOrd
-incremental::Checkpoint: Default, Forget, Move
-incremental::CvvdpScore: Clone, Copy, Debug, Forget, Move, PartialEq
-incremental::FrameWorkspace: Default, Forget, Move
-incremental::IncrementalRef: Forget, Move
-incremental::IncrementalState: Forget, Move
-incremental::LinearPlanes<'a>: Clone, Copy, Debug, Forget, Move
-incremental::Rect: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-kernels::csf::CsfChannel: Clone, Copy, Debug, Eq, Forget, Move, PartialEq
-kernels::pyramid::Band: Forget, Move
-kernels::pyramid::WeberPyramid: Forget, Move
-params::CsfParams: Clone, Copy, Debug, Forget, Move
-params::CvvdpParams: Clone, Copy, Debug, Default, Forget, Move
-params::DisplayGeometry: Clone, Copy, Debug, Forget, Move, PartialEq
-params::DisplayModel: Clone, Copy, Debug, Default, Forget, Move, PartialEq
-params::Eotf: Clone, Copy, Debug, Default, Forget, Move, PartialEq
-params::JodParams: Clone, Copy, Debug, Forget, Move
-params::MaskingParams: Clone, Copy, Debug, Forget, Move
-params::PerfMode: Clone, Copy, Debug, Default, Eq, Forget, Move, PartialEq
-params::PoolingParams: Clone, Copy, Debug, Forget, Move
-params::Primaries: Clone, Copy, Debug, Default, Forget, Move, PartialEq
+Error: Clone, Debug, Display, Eq, Error, PartialEq
+FrameLayout: Clone, Copy, Debug, Default, Eq, PartialEq
+TempFilter: Clone, Copy, Debug, Default, Eq, PartialEq
+TempPadding: Clone, Copy, Debug, Default, Eq, PartialEq
+VideoScorerOptions: Clone, Copy, Debug, Default, PartialEq
+VideoStats: Clone, Debug
+display::CustomDisplay: Clone, Debug, PartialEq
+display::CvvdpDisplay: Clone, Debug, Display, From<display::CustomDisplay>, From<display::DisplayPreset>, FromStr, PartialEq
+display::DisplayError: Clone, Debug, Display, Eq, Error, PartialEq
+display::DisplayPreset: Clone, Copy, Debug, Display, Eq, FromStr, Hash, Ord, PartialEq, PartialOrd
+incremental::Checkpoint: Default
+incremental::CvvdpScore: Clone, Copy, Debug, PartialEq
+incremental::FrameWorkspace: Default
+incremental::LinearPlanes<'a>: Clone, Copy, Debug
+incremental::Rect: Clone, Copy, Debug, Eq, PartialEq
+kernels::csf::CsfChannel: Clone, Copy, Debug, Eq, PartialEq
+params::CsfParams: Clone, Copy, Debug
+params::CvvdpParams: Clone, Copy, Debug, Default
+params::DisplayGeometry: Clone, Copy, Debug, PartialEq
+params::DisplayModel: Clone, Copy, Debug, Default, PartialEq
+params::Eotf: Clone, Copy, Debug, Default, PartialEq
+params::JodParams: Clone, Copy, Debug
+params::MaskingParams: Clone, Copy, Debug
+params::PerfMode: Clone, Copy, Debug, Default, Eq, PartialEq
+params::PoolingParams: Clone, Copy, Debug
+params::Primaries: Clone, Copy, Debug, Default, PartialEq
 
 ## auto traits
 
