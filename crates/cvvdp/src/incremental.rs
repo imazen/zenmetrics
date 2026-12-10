@@ -634,7 +634,7 @@ fn expand_v_even_inner(token: Token, prev: &[f32], cur: &[f32], next: &[f32], ou
         let vp = f32x8::from_slice_t(token, &prev[i..i + 8]);
         let vc = f32x8::from_slice_t(token, &cur[i..i + 8]);
         let vn = f32x8::from_slice_t(token, &next[i..i + 8]);
-        let res = c01.mul_add_relaxed(vp + vn, c08 * vc);
+        let res = c01 * (vp + vn) + c08 * vc;
         out[i..i + 8].copy_from_slice(&res.to_array());
         i += 8;
     }
@@ -691,7 +691,7 @@ fn expand_h_pairs_inner(token: Token, v: &[f32], base_j: usize, pairs: usize, ou
         let vp = f32x8::from_slice_t(token, &v[j - 1..j + 7]);
         let vc = f32x8::from_slice_t(token, &v[j..j + 8]);
         let vn = f32x8::from_slice_t(token, &v[j + 1..j + 9]);
-        let ev = c01.mul_add_relaxed(vp + vn, c08 * vc).to_array();
+        let ev = (c01 * (vp + vn) + c08 * vc).to_array();
         let od = (half * (vc + vn)).to_array();
         let o = &mut out[2 * k..2 * k + 16];
         o[0] = ev[0];
@@ -896,48 +896,6 @@ fn compute_tp_row(fine: &[f32], exp_c: &[f32], exp_l: &[f32], sens: &[f32], tp_o
     );
 }
 
-#[archmage::attune(_*_t, +v4x(cfg(avx512)), define(f32x8))]
-#[allow(clippy::too_many_arguments)]
-fn accumulate_l2_tiles_row_inner(
-    token: Token,
-    d0: &[f32],
-    d1: &[f32],
-    d2: &[f32],
-    dirty_x0: usize,
-    dirty_x1: usize,
-    tile_x0: usize,
-    tile_x1: usize,
-    tiles: &mut [[f64; 3]],
-) {
-    let two_eps = f32x8::splat_t(token, 2.0 * SAFE_EPS);
-    let mut lx = 0usize;
-    for tx in tile_x0..tile_x1 {
-        let tile_end = ((tx + 1) * TILE).min(dirty_x1) - dirty_x0;
-        let tile = &mut tiles[tx];
-        if tile_end - lx == 8 {
-            let v0 = f32x8::from_slice_t(token, &d0[lx..lx + 8]).abs();
-            let v1 = f32x8::from_slice_t(token, &d1[lx..lx + 8]).abs();
-            let v2 = f32x8::from_slice_t(token, &d2[lx..lx + 8]).abs();
-            tile[0] += f64::from((v0 * (v0 + two_eps)).reduce_add());
-            tile[1] += f64::from((v1 * (v1 + two_eps)).reduce_add());
-            tile[2] += f64::from((v2 * (v2 + two_eps)).reduce_add());
-        } else {
-            let mut s0 = 0.0f64;
-            let mut s1 = 0.0f64;
-            let mut s2 = 0.0f64;
-            for x in lx..tile_end {
-                s0 += l2_term_f64(d0[x]);
-                s1 += l2_term_f64(d1[x]);
-                s2 += l2_term_f64(d2[x]);
-            }
-            tile[0] += s0;
-            tile[1] += s1;
-            tile[2] += s2;
-        }
-        lx = tile_end;
-    }
-}
-
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn accumulate_l2_tiles_row(
@@ -950,10 +908,23 @@ fn accumulate_l2_tiles_row(
     tile_x1: usize,
     tiles: &mut [[f64; 3]],
 ) {
-    archmage::attuned!(
-        accumulate_l2_tiles_row_inner(d0, d1, d2, dirty_x0, dirty_x1, tile_x0, tile_x1, tiles),
-        [_v4x(cfg(avx512)), _v3, _neon, _wasm128, _scalar]
-    );
+    let mut lx = 0usize;
+    for tx in tile_x0..tile_x1 {
+        let tile_end = ((tx + 1) * TILE).min(dirty_x1) - dirty_x0;
+        let tile = &mut tiles[tx];
+        let mut s0 = 0.0f64;
+        let mut s1 = 0.0f64;
+        let mut s2 = 0.0f64;
+        for x in lx..tile_end {
+            s0 += l2_term_f64(d0[x]);
+            s1 += l2_term_f64(d1[x]);
+            s2 += l2_term_f64(d2[x]);
+        }
+        tile[0] += s0;
+        tile[1] += s1;
+        tile[2] += s2;
+        lx = tile_end;
+    }
 }
 
 /// Expand one fine row `fy` (`cols = x0..x1`) from coarse level (`cw × ch`) into `out[..cols.len()]`.
@@ -2748,6 +2719,104 @@ mod tests {
                 committed.jod,
                 fresh.score().jod
             );
+        }
+    }
+
+    #[test]
+    fn incremental_patch_matches_workspace_within_1e_12() {
+        const SIDE: usize = 64;
+        let src: [Vec<f32>; 3] = core::array::from_fn(|channel| {
+            (0..SIDE * SIDE)
+                .map(|i| 0.1 + ((i * 41 + channel * 59) % 251) as f32 / 300.0)
+                .collect()
+        });
+        let mut baseline = src.clone();
+        for plane in &mut baseline {
+            for y in 12..52 {
+                for x in 12..52 {
+                    let value = &mut plane[y * SIDE + x];
+                    *value = 1.0 - *value;
+                }
+            }
+        }
+        let rects = [
+            Rect::new(16, 16, 48, 48),
+            Rect::new(7, 5, 20, 16),
+            Rect::new(55, 57, 64, 64),
+            Rect::new(11, 13, 12, 14),
+            Rect::new(0, 0, SIDE, SIDE),
+        ];
+
+        for preset in [
+            DisplayPreset::MacbookPro16,
+            DisplayPreset::Standard4k,
+            DisplayPreset::StandardFhd,
+        ] {
+            let ref_view =
+                LinearPlanes::new(src.each_ref().map(Vec::as_slice), SIDE, SIDE, SIDE).unwrap();
+            let base_view =
+                LinearPlanes::new(baseline.each_ref().map(Vec::as_slice), SIDE, SIDE, SIDE)
+                    .unwrap();
+            let iref = IncrementalRef::from_preset(preset, ref_view).unwrap();
+            let mut ws = FrameWorkspace::new();
+            let mut state = IncrementalState::new(&iref, base_view).unwrap();
+            let mut ckpt = Checkpoint::default();
+
+            let ws_base = ws.compare(&iref, base_view).unwrap();
+            assert!(
+                (state.score().distortion - ws_base.distortion).abs() < 1e-11,
+                "{preset:?} base distortion: inc={} ws={}",
+                state.score().distortion,
+                ws_base.distortion
+            );
+            assert!(
+                (state.score().jod - ws_base.jod).abs() < 1e-12,
+                "{preset:?} base jod: inc={} ws={}",
+                state.score().jod,
+                ws_base.jod
+            );
+
+            for rect in rects {
+                let mut candidate = baseline.clone();
+                let mut patch: [Vec<f32>; 3] =
+                    core::array::from_fn(|_| Vec::with_capacity(rect.width() * rect.height()));
+                for c in 0..3 {
+                    for y in rect.y0..rect.y1 {
+                        let row = &src[c][y * SIDE + rect.x0..y * SIDE + rect.x1];
+                        candidate[c][y * SIDE + rect.x0..y * SIDE + rect.x1].copy_from_slice(row);
+                        patch[c].extend_from_slice(row);
+                    }
+                }
+                let pview = LinearPlanes::new(
+                    patch.each_ref().map(Vec::as_slice),
+                    rect.width(),
+                    rect.height(),
+                    rect.width(),
+                )
+                .unwrap();
+                let trial = state
+                    .update_patch_checkpointed(&iref, rect, pview, &mut ckpt)
+                    .unwrap();
+                state.rollback(&ckpt);
+                let cand_view =
+                    LinearPlanes::new(candidate.each_ref().map(Vec::as_slice), SIDE, SIDE, SIDE)
+                        .unwrap();
+                let ws_score = ws.compare(&iref, cand_view).unwrap();
+                assert!(
+                    (trial.distortion - ws_score.distortion).abs() < 1e-11,
+                    "{preset:?} {rect:?} distortion: trial={} ws={} diff={}",
+                    trial.distortion,
+                    ws_score.distortion,
+                    (trial.distortion - ws_score.distortion).abs()
+                );
+                assert!(
+                    (trial.jod - ws_score.jod).abs() < 1e-12,
+                    "{preset:?} {rect:?} jod: trial={} ws={} diff={}",
+                    trial.jod,
+                    ws_score.jod,
+                    (trial.jod - ws_score.jod).abs()
+                );
+            }
         }
     }
 }
