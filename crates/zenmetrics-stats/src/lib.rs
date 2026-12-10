@@ -68,6 +68,7 @@
 //! See `imazen/zensim`'s CHANGELOG.md for the BREAKING semantics
 //! migration note.
 
+pub mod bd_rate;
 pub mod consensus;
 pub mod forced_choice;
 pub mod jnd;
@@ -77,7 +78,12 @@ pub mod panel;
 pub mod resample;
 pub mod scatter;
 mod special;
+pub mod within_source;
 
+pub use bd_rate::{
+    ArmBdRateSummary, BdError, BdMethod, BdQualityResult, BdRatePanel, BdRateResult,
+    QualityDirection, RdPoint, bd_quality, bd_rate, bd_rate_panel, compare_arms_bd_rate,
+};
 pub use panel::{
     Decision, DecisiveOutcome, LightPanel, PanelStats, ValAggregate, bootstrap_ci_delta,
     compute_light_panel, compute_panel, decisive, kendall_tau, mrr_h, outlier_ratio,
@@ -85,5 +91,8 @@ pub use panel::{
     pwrc_sa_st_auc, ranks, rescale_logistic, sa_st_curve, spearman, two_sided_p, z_rmse,
     z_rmse_per_sample,
 };
-
 pub use special::{student_t_quantile, student_t_upper_tail};
+pub use within_source::{
+    PanelWarnings, SourceCorrelation, WithinSourcePanel, diagnose_panel_warnings,
+    within_source_panel,
+};
