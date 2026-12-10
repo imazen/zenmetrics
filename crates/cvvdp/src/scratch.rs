@@ -12,7 +12,7 @@
 //!   to each band's pixel count. Re-used across bands by resizing.
 //! - **WeberPyramid slots + per-band workspaces**: 6 `WeberPyramid`
 //!   output buffers (one per channel × side) and `n_levels` band
-//!   workspaces, each holding the 13 per-band Vec<f32> slots
+//!   workspaces, each holding the 13 per-band `Vec<f32>` slots
 //!   consumed by the band loop. Indexed by band index, so the
 //!   parallel band loop can write into them without aliasing.
 

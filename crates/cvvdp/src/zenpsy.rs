@@ -1,0 +1,613 @@
+//! Opt-in `zenpsy-api` adapter for `cvvdp`, exposing deterministic full-frame
+//! ColorVideoVDP scoring, reusable prepared references, and single-pass
+//! checkpointed incremental [`PatchSession`] RDO with bit-exact rollback.
+
+/// The shared metric contract and its compatible Zenpixels types.
+pub use zenpsy_api;
+
+use crate::display::DisplayPreset;
+use crate::incremental::{
+    Checkpoint, CvvdpScore, FrameWorkspace, IncrementalRef, IncrementalState, LinearPlanes, Rect,
+};
+use crate::{Error, PYCVVDP_REFERENCE_VERSION};
+use alloc::vec;
+use alloc::vec::Vec;
+use zenpsy_api::helpers::{self, Assessment, RgbInput};
+use zenpsy_api::zenpixels::PixelRect;
+use zenpsy_api::{
+    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameView, MapRequest, Metric,
+    MetricError, MetricId, MetricResult, PatchDecision, PatchSession, PreparePatchSession,
+    PrepareReference, ReferenceMemory, ResultMetricExt, Score, ScoreSpec, WarmReference, fail,
+};
+
+const FAMILY: &str = "cvvdp";
+/// Primary ColorVideoVDP JOD score key (`10.0` = identical, higher is better).
+pub const SCORE_KEY: &str = "cvvdp";
+/// Raw pooled ColorVideoVDP distortion key (`0.0` = identical, lower is better).
+pub const DISTORTION_KEY: &str = "cvvdp.distortion";
+
+static SCORE_SPECS: [ScoreSpec; 2] = [
+    ScoreSpec::new_with_unit(SCORE_KEY, Direction::Higher, "JOD").with_perfect(10.0),
+    ScoreSpec::new(DISTORTION_KEY, Direction::Lower).with_perfect(0.0),
+];
+
+fn classify(e: &Error) -> ErrorKind {
+    match e {
+        Error::InvalidImageSize { .. } => ErrorKind::TooSmall,
+        Error::DimensionMismatch { .. } | Error::PlaneShapeMismatch { .. } => {
+            ErrorKind::DimensionMismatch
+        }
+        Error::InvalidFps | Error::TooShortForFilter { .. } => ErrorKind::InvalidConfig,
+        Error::NoFrames | Error::NoWarmReference => ErrorKind::Internal,
+        _ => ErrorKind::Internal,
+    }
+}
+
+fn native<T>(r: Result<T, Error>) -> MetricResult<T> {
+    r.metric_err_with(FAMILY, classify)
+}
+
+// Exact IEC 61966-2-1 sRGB u8 -> linear f32 lookup table (no_std, zero libm dep).
+const SRGB_LUT: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let x = (i as f64) / 255.0;
+        lut[i] = if x <= 0.04045 {
+            (x / 12.92) as f32
+        } else {
+            // Const-eval pow((x + 0.055)/1.055, 2.4) via exp(2.4 * ln(t)) with Newton/Taylor.
+            let t = (x + 0.055) / 1.055;
+            // Range-reduce t in [0.088, 1.0] to u in [-0.5, 0.5] around 1.0 via halving/doubling:
+            let mut m = t;
+            let mut k = 0i32;
+            while m < core::f64::consts::FRAC_1_SQRT_2 {
+                m *= 2.0;
+                k -= 1;
+            }
+            let z = (m - 1.0) / (m + 1.0);
+            let z2 = z * z;
+            let mut term = z;
+            let mut ln_m = 0.0;
+            let mut n = 1usize;
+            while n <= 23 {
+                ln_m += term / (n as f64);
+                term *= z2;
+                n += 2;
+            }
+            ln_m *= 2.0;
+            let ln_t = ln_m + (k as f64) * core::f64::consts::LN_2;
+            let y = 2.4 * ln_t;
+            // exp(y) via Taylor series (|y| <= 5.9, scale by 1/16 then square 4x for full f64 accuracy)
+            let ys = y / 16.0;
+            let mut e = 1.0;
+            let mut p = 1.0;
+            let mut j = 1usize;
+            while j <= 20 {
+                p *= ys / (j as f64);
+                e += p;
+                j += 1;
+            }
+            e *= e;
+            e *= e;
+            e *= e;
+            e *= e;
+            e as f32
+        };
+        i += 1;
+    }
+    lut
+};
+
+/// Zero-allocation stack evaluation for score-only lending (`with_current`,
+/// `with_probe_patch`, `with_apply_patch`, `try_patch`).
+#[derive(Clone, Copy, Debug)]
+struct ScalarEval {
+    score: CvvdpScore,
+}
+
+impl Evaluation for ScalarEval {
+    fn scores(&self) -> impl Iterator<Item = Score<'_>> {
+        [
+            Score::new(&SCORE_SPECS[0], self.score.jod),
+            Score::new(&SCORE_SPECS[1], self.score.distortion),
+        ]
+        .into_iter()
+    }
+}
+
+enum PlaneSource<'a> {
+    Borrowed(LinearPlanes<'a>),
+    Scratch { width: usize, height: usize },
+}
+
+fn extract_into_scratch<'a>(
+    frame: &FrameView<'a>,
+    opts: EvalOpts<'_>,
+    min_size: (u32, u32),
+    scratch: &mut [Vec<f32>; 3],
+) -> MetricResult<PlaneSource<'a>> {
+    let admitted =
+        helpers::validate_rgb(frame, opts, min_size).map_err(|e| helpers::context(e, FAMILY))?;
+    let (w, h) = frame.size();
+    let (w, h) = (w as usize, h as usize);
+    if let RgbInput::LinearPlanar(p) = &admitted {
+        let ps = p.planes();
+        if let (Ok(g0), Ok(g1), Ok(g2)) = (
+            ps[0].try_sample_grid::<f32>(),
+            ps[1].try_sample_grid::<f32>(),
+            ps[2].try_sample_grid::<f32>(),
+        ) && let (Some(s0), Some(s1), Some(s2)) =
+            (g0.as_contiguous(), g1.as_contiguous(), g2.as_contiguous())
+        {
+            if s0.iter().any(|v| !v.is_finite())
+                || s1.iter().any(|v| !v.is_finite())
+                || s2.iter().any(|v| !v.is_finite())
+            {
+                return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+            }
+            let planes = native(LinearPlanes::new([s0, s1, s2], w, h, w))?;
+            return Ok(PlaneSource::Borrowed(planes));
+        }
+    }
+
+    let n = w.checked_mul(h).ok_or_else(|| {
+        zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+    })?;
+    for buf in scratch.iter_mut() {
+        buf.clear();
+        buf.try_reserve(n).map_err(|e| {
+            zenpsy_api::whereat::at(
+                MetricError::from_detail(ErrorKind::Resource, e).with_metric(FAMILY),
+            )
+        })?;
+    }
+    match admitted {
+        RgbInput::Srgb(p) => {
+            for y in 0..h as u32 {
+                let row = p.row(y);
+                for px in row.as_chunks::<3>().0.iter().take(w) {
+                    scratch[0].push(SRGB_LUT[usize::from(px[0])]);
+                    scratch[1].push(SRGB_LUT[usize::from(px[1])]);
+                    scratch[2].push(SRGB_LUT[usize::from(px[2])]);
+                }
+            }
+        }
+        RgbInput::LinearPacked(p) => {
+            for y in 0..h as u32 {
+                let row = p.row(y);
+                for px in row.as_chunks::<12>().0.iter().take(w) {
+                    let r = f32::from_ne_bytes([px[0], px[1], px[2], px[3]]);
+                    let g = f32::from_ne_bytes([px[4], px[5], px[6], px[7]]);
+                    let b = f32::from_ne_bytes([px[8], px[9], px[10], px[11]]);
+                    if !(r.is_finite() && g.is_finite() && b.is_finite()) {
+                        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+                    }
+                    scratch[0].push(r);
+                    scratch[1].push(g);
+                    scratch[2].push(b);
+                }
+            }
+        }
+        RgbInput::LinearPlanar(p) => {
+            let ps = p.planes();
+            for c in 0..3 {
+                if let Ok(grid) = ps[c].try_sample_grid::<f32>() {
+                    for y in 0..h as u32 {
+                        let row = grid.row(y);
+                        if row.iter().any(|v| !v.is_finite()) {
+                            return fail(
+                                MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY),
+                            );
+                        }
+                        scratch[c].extend_from_slice(row);
+                    }
+                } else {
+                    for y in 0..h as u32 {
+                        let row = ps[c].row(y);
+                        for chunk in row.as_chunks::<4>().0.iter().take(w) {
+                            let v = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            if !v.is_finite() {
+                                return fail(
+                                    MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY),
+                                );
+                            }
+                            scratch[c].push(v);
+                        }
+                    }
+                }
+            }
+        }
+        _ => return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY)),
+    }
+    Ok(PlaneSource::Scratch {
+        width: w,
+        height: h,
+    })
+}
+
+fn with_planes<T>(
+    frame: &FrameView<'_>,
+    opts: EvalOpts<'_>,
+    min_size: (u32, u32),
+    scratch: &mut [Vec<f32>; 3],
+    f: impl FnOnce(LinearPlanes<'_>) -> MetricResult<T>,
+) -> MetricResult<T> {
+    match extract_into_scratch(frame, opts, min_size, scratch)? {
+        PlaneSource::Borrowed(planes) => f(planes),
+        PlaneSource::Scratch { width, height } => {
+            let planes = native(LinearPlanes::new(
+                [&scratch[0], &scratch[1], &scratch[2]],
+                width,
+                height,
+                width,
+            ))?;
+            f(planes)
+        }
+    }
+}
+
+fn build_assessment(score: CvvdpScore) -> MetricResult<Assessment> {
+    Assessment::new(&SCORE_SPECS, vec![score.jod, score.distortion], Vec::new())
+}
+
+fn reject_maps(opts: EvalOpts<'_>) -> MetricResult<()> {
+    match opts.map_request() {
+        MapRequest::None => Ok(()),
+        MapRequest::Native | MapRequest::Named(_) => {
+            fail(MetricError::new(ErrorKind::NoMap).with_metric(FAMILY))
+        }
+        _ => fail(MetricError::new(ErrorKind::NoMap).with_metric(FAMILY)),
+    }
+}
+
+fn to_rect(r: PixelRect) -> Rect {
+    Rect::new(
+        r.x as usize,
+        r.y as usize,
+        (r.x + r.width) as usize,
+        (r.y + r.height) as usize,
+    )
+}
+
+/// Configured ColorVideoVDP `zenpsy-api` metric for a specific display preset.
+#[derive(Clone, Copy, Debug)]
+pub struct Cvvdp {
+    preset: DisplayPreset,
+}
+
+impl Default for Cvvdp {
+    fn default() -> Self {
+        Self::new(DisplayPreset::Standard4k)
+    }
+}
+
+impl Cvvdp {
+    /// Configure ColorVideoVDP for `preset`.
+    pub const fn new(preset: DisplayPreset) -> Self {
+        Self { preset }
+    }
+
+    /// Active viewing display preset.
+    pub const fn preset(&self) -> DisplayPreset {
+        self.preset
+    }
+}
+
+/// Owned, input-independent ColorVideoVDP reference pyramid (`Send + Sync`).
+pub struct PreparedCvvdp {
+    reference: IncrementalRef,
+    workspace: FrameWorkspace,
+    scratch: [Vec<f32>; 3],
+}
+
+/// Stateful full-frame incremental ColorVideoVDP patch session borrowing a
+/// [`PreparedCvvdp`]. Overrides [`PatchSession::try_patch`] using in-place
+/// checkpointing so committed patches incur zero recomputation and rejected
+/// patches restore bit-exact state.
+pub struct CvvdpPatchSession<'a> {
+    reference: &'a IncrementalRef,
+    state: IncrementalState,
+    checkpoint: Checkpoint,
+    patch_buf: [Vec<f32>; 3],
+}
+
+impl Metric for Cvvdp {
+    type Output = Assessment;
+
+    fn id(&self) -> MetricId {
+        MetricId::new(FAMILY, zenpsy_api::implementation!(1))
+            .with_reference(alloc::format!("pycvvdp {PYCVVDP_REFERENCE_VERSION}"))
+            .with_config("display", self.preset.name())
+    }
+
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SCORE_SPECS
+    }
+
+    fn min_size(&self) -> Option<(u32, u32)> {
+        Some((8, 8))
+    }
+
+    fn evaluate(
+        &mut self,
+        reference: &FrameView<'_>,
+        candidate: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        reject_maps(opts)?;
+        let mut prepared = self.warm_reference(reference, opts)?;
+        prepared.evaluate(candidate, opts)
+    }
+}
+
+impl PrepareReference for Cvvdp {
+    type Prepared = PreparedCvvdp;
+
+    fn reference_memory(&self, width: u32, height: u32) -> Option<ReferenceMemory> {
+        let px = u64::from(width).checked_mul(u64::from(height))?;
+        // Multi-scale DKL + Laplacian + CSF pyramid (~80 B/px persistent, ~48 B/px workspace).
+        Some(ReferenceMemory::new(
+            px.saturating_mul(80),
+            Some(px.saturating_mul(48)),
+        ))
+    }
+
+    fn warm_reference(
+        &self,
+        reference: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Prepared> {
+        opts.checkpoint()?;
+        let preset = self.preset;
+        let mut scratch = [Vec::new(), Vec::new(), Vec::new()];
+        let iref = with_planes(reference, opts, (8, 8), &mut scratch, |planes| {
+            opts.checkpoint()?;
+            native(IncrementalRef::from_preset(preset, planes))
+        })?;
+        opts.checkpoint()?;
+        Ok(PreparedCvvdp {
+            reference: iref,
+            workspace: FrameWorkspace::new(),
+            scratch: [Vec::new(), Vec::new(), Vec::new()],
+        })
+    }
+}
+
+impl WarmReference for PreparedCvvdp {
+    type Output = Assessment;
+
+    fn is_deterministic(&self) -> bool {
+        true
+    }
+
+    fn release_scratch(&mut self) {
+        self.workspace = FrameWorkspace::new();
+        for v in &mut self.scratch {
+            *v = Vec::new();
+        }
+    }
+
+    fn evaluate(
+        &mut self,
+        candidate: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        opts.checkpoint()?;
+        reject_maps(opts)?;
+        let iref = &self.reference;
+        let ws = &mut self.workspace;
+        let score = with_planes(candidate, opts, (8, 8), &mut self.scratch, |planes| {
+            opts.checkpoint()?;
+            native(ws.compare(iref, planes))
+        })?;
+        opts.checkpoint()?;
+        build_assessment(score)
+    }
+
+    fn with_evaluation(
+        &mut self,
+        candidate: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+        consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
+    ) -> MetricResult<()> {
+        opts.checkpoint()?;
+        reject_maps(opts)?;
+        let iref = &self.reference;
+        let ws = &mut self.workspace;
+        let score = with_planes(candidate, opts, (8, 8), &mut self.scratch, |planes| {
+            opts.checkpoint()?;
+            native(ws.compare(iref, planes))
+        })?;
+        opts.checkpoint()?;
+        let eval = ScalarEval { score };
+        consumer(&EvaluationRef::new(&eval))
+    }
+}
+
+impl PreparePatchSession for PreparedCvvdp {
+    type Session<'a> = CvvdpPatchSession<'a>;
+
+    fn patch_session_memory(&self) -> Option<ReferenceMemory> {
+        let persistent = self.reference.memory_bytes() as u64;
+        Some(ReferenceMemory::new(persistent, Some(512 * 1024)))
+    }
+
+    fn patch_halo_pixels(&self) -> Option<u32> {
+        Some(64)
+    }
+
+    fn warm_patch_session<'a>(
+        &'a self,
+        baseline: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Session<'a>> {
+        opts.checkpoint()?;
+        let mut patch_buf = [Vec::new(), Vec::new(), Vec::new()];
+        let state = with_planes(baseline, opts, (8, 8), &mut patch_buf, |planes| {
+            opts.checkpoint()?;
+            native(IncrementalState::new(&self.reference, planes))
+        })?;
+        for v in &mut patch_buf {
+            *v = Vec::new();
+        }
+        opts.checkpoint()?;
+        Ok(CvvdpPatchSession {
+            reference: &self.reference,
+            state,
+            checkpoint: Checkpoint::default(),
+            patch_buf,
+        })
+    }
+}
+
+impl PatchSession for CvvdpPatchSession<'_> {
+    type Output = Assessment;
+
+    fn is_deterministic(&self) -> bool {
+        true
+    }
+
+    fn release_scratch(&mut self) {
+        self.checkpoint = Checkpoint::default();
+        for v in &mut self.patch_buf {
+            *v = Vec::new();
+        }
+    }
+
+    fn with_current(
+        &self,
+        consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
+    ) -> MetricResult<()> {
+        let eval = ScalarEval {
+            score: self.state.score(),
+        };
+        consumer(&EvaluationRef::new(&eval))
+    }
+
+    fn reset_candidate(
+        &mut self,
+        baseline: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        opts.checkpoint()?;
+        reject_maps(opts)?;
+        let iref = self.reference;
+        let state = with_planes(baseline, opts, (8, 8), &mut self.patch_buf, |planes| {
+            opts.checkpoint()?;
+            native(IncrementalState::new(iref, planes))
+        })?;
+        self.state = state;
+        build_assessment(self.state.score())
+    }
+
+    fn probe_patch(
+        &mut self,
+        region: PixelRect,
+        patch: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        opts.checkpoint()?;
+        reject_maps(opts)?;
+        let rect = to_rect(region);
+        let iref = self.reference;
+        let state = &mut self.state;
+        let cp = &mut self.checkpoint;
+        let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
+            let s = native(state.update_patch_checkpointed(iref, rect, planes, cp))?;
+            state.rollback(cp);
+            Ok(s)
+        })?;
+        build_assessment(score)
+    }
+
+    fn with_probe_patch(
+        &mut self,
+        region: PixelRect,
+        patch: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+        consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
+    ) -> MetricResult<()> {
+        opts.checkpoint()?;
+        reject_maps(opts)?;
+        let rect = to_rect(region);
+        let iref = self.reference;
+        let state = &mut self.state;
+        let cp = &mut self.checkpoint;
+        let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
+            let s = native(state.update_patch_checkpointed(iref, rect, planes, cp))?;
+            state.rollback(cp);
+            Ok(s)
+        })?;
+        let eval = ScalarEval { score };
+        consumer(&EvaluationRef::new(&eval))
+    }
+
+    fn apply_patch(
+        &mut self,
+        region: PixelRect,
+        patch: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        opts.checkpoint()?;
+        reject_maps(opts)?;
+        let rect = to_rect(region);
+        let iref = self.reference;
+        let state = &mut self.state;
+        let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
+            native(state.update_patch(iref, rect, planes))
+        })?;
+        build_assessment(score)
+    }
+
+    fn with_apply_patch(
+        &mut self,
+        region: PixelRect,
+        patch: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+        consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
+    ) -> MetricResult<()> {
+        opts.checkpoint()?;
+        reject_maps(opts)?;
+        let rect = to_rect(region);
+        let iref = self.reference;
+        let state = &mut self.state;
+        let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
+            native(state.update_patch(iref, rect, planes))
+        })?;
+        let eval = ScalarEval { score };
+        consumer(&EvaluationRef::new(&eval))
+    }
+
+    /// Single-pass in-place checkpointed transaction: zero recomputation on
+    /// `Commit`, bit-exact rollback on `Rollback` or consumer error.
+    fn try_patch(
+        &mut self,
+        region: PixelRect,
+        patch: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+        decide: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<PatchDecision>,
+    ) -> MetricResult<PatchDecision> {
+        opts.checkpoint()?;
+        reject_maps(opts)?;
+        let rect = to_rect(region);
+        let iref = self.reference;
+        let state = &mut self.state;
+        let cp = &mut self.checkpoint;
+        let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
+            native(state.update_patch_checkpointed(iref, rect, planes, cp))
+        })?;
+        let eval = ScalarEval { score };
+        match decide(&EvaluationRef::new(&eval)) {
+            Ok(PatchDecision::Commit) => Ok(PatchDecision::Commit),
+            Ok(PatchDecision::Rollback) => {
+                self.state.rollback(&self.checkpoint);
+                Ok(PatchDecision::Rollback)
+            }
+            Err(e) => {
+                self.state.rollback(&self.checkpoint);
+                Err(e)
+            }
+        }
+    }
+}

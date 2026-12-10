@@ -22,10 +22,12 @@ avx512 = ["zenmetrics-math/avx512", "archmage/avx512", "magetypes/avx512"]
 # Use the standard library — most users want this. With `std` disabled
 # the crate falls back to `core + alloc` only, which is what no_std
 # wasm32 targets need.
-std = ["zenmetrics-abstractions/std", "zenmetrics-math/std"]
+std = ["zenmetrics-abstractions/std", "zenmetrics-math/std", "serde_json/std", "zenpixels/std"]
 # Allocator-only build. `alloc` is implied — kept as a feature to
 # make intent explicit. no_std + alloc is the minimum target.
 alloc = []
+## Zenpixels 0.6 frame views and ZenPsyAPI scoring and patch sessions.
+zenpsy = ["dep:zenpsy-api"]
 # Rayon-backed per-band parallelism. Implies std (rayon requires std).
 parallel = ["std", "dep:rayon"]
 # `zenpixels` integration smoke (scoring direct from `PixelLayout`).
@@ -55,14 +57,17 @@ archmage = { workspace = true }
 magetypes = { workspace = true }
 # JSON parsing for vendored display_models.json / color_spaces.json
 # preset registry (src/presets.rs).
-serde_json = { workspace = true }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
 rayon = { version = "1.10", optional = true }
-zenpixels = { version = ">=0.2.11, <0.4.0", default-features = false, features = ["std"] }
+zenpsy-api = { version = "0.1.0", default-features = false, features = ["implementer-helpers"], optional = true }
+zenpixels = { version = ">=0.2.11, <0.4.0", default-features = false }
 zenmetrics-abstractions = { path = "../zenmetrics-abstractions", default-features = false }
 zenpixels-convert = { version = ">=0.2.11, <0.4.0", default-features = false, features = ["std"], optional = true }
 
 [dev-dependencies]
 zenbench = "0.1.7"
+allocation-counter = "0.8.1"
+zenpsy-testkit = "0.1.0"
 # DEV-only: lets the bench disable the baseline SIMD token so the "scalar"
 # arm is real. Feature unification keeps this to test/bench builds.
 archmage = { workspace = true, features = ["testable_dispatch"] }

@@ -71,6 +71,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "allocation-counter"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "beb9e990c0a33699f1984d85a6abead615ccc72dd8130bf3e15dcabe2ca149c9"
+
+[[package]]
 name = "allocator-api2"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -805,7 +811,7 @@ dependencies = [
  "zenforks-cubecl",
  "zenmetrics-corpus",
  "zenmetrics-gpu-core",
- "zenpixels",
+ "zenpixels 0.2.16",
 ]
 
 [[package]]
@@ -1196,7 +1202,7 @@ dependencies = [
  "zenmetrics-cli",
  "zenmetrics-corpus",
  "zenmetrics-math",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenresize",
  "zensim 0.3.0",
 ]
@@ -1445,6 +1451,7 @@ dependencies = [
 name = "cvvdp"
 version = "0.1.0"
 dependencies = [
+ "allocation-counter",
  "archmage",
  "fast-ssim2 0.9.1",
  "image",
@@ -1455,8 +1462,10 @@ dependencies = [
  "zenmetrics-abstractions",
  "zenmetrics-corpus",
  "zenmetrics-math",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenpixels-convert",
+ "zenpsy-api",
+ "zenpsy-testkit",
 ]
 
 [[package]]
@@ -1491,7 +1500,7 @@ dependencies = [
  "zenforks-cubecl",
  "zenmetrics-corpus",
  "zenmetrics-gpu-core",
- "zenpixels",
+ "zenpixels 0.2.16",
 ]
 
 [[package]]
@@ -1716,7 +1725,7 @@ dependencies = [
  "zenforks-cubecl",
  "zenmetrics-corpus",
  "zenmetrics-gpu-core",
- "zenpixels",
+ "zenpixels 0.2.16",
 ]
 
 [[package]]
@@ -1943,7 +1952,7 @@ dependencies = [
  "num-traits",
  "rayon",
  "thiserror 2.0.21",
- "zenpixels",
+ "zenpixels 0.2.16",
 ]
 
 [[package]]
@@ -1960,7 +1969,7 @@ dependencies = [
  "num-traits",
  "rayon",
  "thiserror 2.0.21",
- "zenpixels",
+ "zenpixels 0.2.16",
 ]
 
 [[package]]
@@ -2325,7 +2334,7 @@ dependencies = [
  "rayon",
  "zenbench 0.1.10 (registry+https://github.com/rust-lang/crates.io-index)",
  "zenmetrics-abstractions",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenpixels-convert",
 ]
 
@@ -2459,7 +2468,7 @@ dependencies = [
  "zenbench 0.1.10 (registry+https://github.com/rust-lang/crates.io-index)",
  "zenmetrics-abstractions",
  "zenmetrics-corpus",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenpng 0.2.0 (git+https://github.com/imazen/zenpng?branch=main)",
 ]
 
@@ -2518,6 +2527,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "090dfeab9752b8574ff7b6fcfc96af46f4e4fc5b2cd0a3462e6d419b076eb7d1"
 dependencies = [
  "enough",
+]
+
+[[package]]
+name = "how-far-along"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "341fd592ab88e539e66604194e7bdeabd057bb13ab7227ef1f6c929617d70da9"
+dependencies = [
+ "critical-section",
+ "enough",
+ "how-far",
+]
+
+[[package]]
+name = "how-far-really"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3b9972a73c90b26b7682b067a5b4a34f679ea79f5845a20c1f11df03432a6aa1"
+dependencies = [
+ "how-far",
+ "how-far-along",
 ]
 
 [[package]]
@@ -2955,7 +2985,7 @@ dependencies = [
  "serde_json",
  "zenbench 0.1.10 (registry+https://github.com/rust-lang/crates.io-index)",
  "zenmetrics-abstractions",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenpixels-convert",
 ]
 
@@ -2969,7 +2999,7 @@ dependencies = [
  "iwssim",
  "zenforks-cubecl",
  "zenmetrics-gpu-core",
- "zenpixels",
+ "zenpixels 0.2.16",
 ]
 
 [[package]]
@@ -5290,7 +5320,7 @@ dependencies = [
  "zenforks-cubecl",
  "zenmetrics-corpus",
  "zenmetrics-gpu-core",
- "zenpixels",
+ "zenpixels 0.2.16",
 ]
 
 [[package]]
@@ -5486,7 +5516,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -5984,7 +6014,7 @@ dependencies = [
  "thiserror 2.0.21",
  "wide",
  "zencodec",
- "zenpixels",
+ "zenpixels 0.2.16",
 ]
 
 [[package]]
@@ -6000,7 +6030,7 @@ dependencies = [
  "thiserror 2.0.21",
  "whereat",
  "zencodec",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenpixels-convert",
  "zentone",
 ]
@@ -6017,7 +6047,7 @@ dependencies = [
  "thiserror 2.0.21",
  "whereat",
  "zencodec",
- "zenpixels",
+ "zenpixels 0.2.16",
 ]
 
 [[package]]
@@ -7055,7 +7085,7 @@ dependencies = [
  "garb",
  "linear-srgb",
  "magetypes",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenpixels-convert",
 ]
 
@@ -7068,7 +7098,7 @@ dependencies = [
  "garb",
  "linear-srgb",
  "magetypes",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenpixels-convert",
 ]
 
@@ -7224,7 +7254,7 @@ dependencies = [
  "zenavif-parse",
  "zenavif-serialize 0.2.0",
  "zencodec",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenpixels-convert",
  "zenravif",
 ]
@@ -7322,7 +7352,7 @@ dependencies = [
  "almost-enough",
  "enough",
  "whereat",
- "zenpixels",
+ "zenpixels 0.2.16",
 ]
 
 [[package]]
@@ -7723,8 +7753,18 @@ dependencies = [
  "thiserror 2.0.21",
  "whereat",
  "zencodec",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenquant",
+]
+
+[[package]]
+name = "zenhash"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7bea930ffe448288370027407f7e996a9c478c7101b6b802f7c72bc5761b2902"
+dependencies = [
+ "archmage",
+ "whereat",
 ]
 
 [[package]]
@@ -7760,7 +7800,7 @@ dependencies = [
  "whereat",
  "zenanalyze 0.2.0 (git+https://github.com/imazen/zenanalyze?rev=13d40c3be60e)",
  "zencodec",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenpixels-convert",
  "zenyuv 0.1.3",
 ]
@@ -7791,7 +7831,7 @@ dependencies = [
  "whereat",
  "zencodec",
  "zenjxl-decoder 0.4.0",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenpixels-convert",
 ]
 
@@ -7887,7 +7927,7 @@ dependencies = [
  "how-far",
  "libm",
  "whereat",
- "zenpixels",
+ "zenpixels 0.2.16",
 ]
 
 [[package]]
@@ -7914,7 +7954,7 @@ dependencies = [
  "ssim2-gpu",
  "zenforks-cubecl",
  "zenmetrics-gpu-core",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenpixels-convert",
  "zensim 0.3.0",
  "zensim-gpu",
@@ -7962,7 +8002,7 @@ dependencies = [
  "zenmetrics-api",
  "zenmetrics-math",
  "zenmetrics-nn",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenpixels-convert",
  "zenpng 0.2.0",
  "zensim 0.3.0",
@@ -8042,7 +8082,7 @@ dependencies = [
  "zenmetrics-nn",
  "zenmetrics-orchestrator",
  "zenmetrics-pyiqa-ports",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenpixels-convert",
  "zenpng 0.2.0",
  "zenquant",
@@ -8061,7 +8101,7 @@ name = "zenmetrics-gpu-core"
 version = "0.0.1"
 dependencies = [
  "zenforks-cubecl",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenpixels-convert",
 ]
 
@@ -8148,6 +8188,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "zenpixels"
+version = "0.6.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f655a3e7017a7ea205a3cf821c94273d81b5297b41c7ebfb7541e29aa800f6e"
+dependencies = [
+ "bytemuck",
+ "whereat",
+ "zenhash",
+]
+
+[[package]]
 name = "zenpixels-convert"
 version = "0.2.16"
 source = "git+https://github.com/imazen/zenpixels?rev=e56f626b14e6f0211e020159d30b3a48616e88e0#e56f626b14e6f0211e020159d30b3a48616e88e0"
@@ -8163,7 +8214,7 @@ dependencies = [
  "paste",
  "rgb",
  "whereat",
- "zenpixels",
+ "zenpixels 0.2.16",
 ]
 
 [[package]]
@@ -8186,7 +8237,7 @@ dependencies = [
  "whereat",
  "zencodec",
  "zenflate 0.4.1",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenpixels-convert",
  "zenquant",
 ]
@@ -8210,7 +8261,7 @@ dependencies = [
  "whereat",
  "zencodec",
  "zenflate 0.3.6",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenpixels-convert",
  "zenquant",
 ]
@@ -8224,6 +8275,33 @@ dependencies = [
  "bytemuck",
  "libm",
  "lz4_flex",
+]
+
+[[package]]
+name = "zenpsy-api"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15ad4a5cc9a2bbc2ff4f3078db9b92b99d8836ef876e982554da531e6377697f"
+dependencies = [
+ "enough",
+ "how-far",
+ "whereat",
+ "zenpixels 0.6.0",
+]
+
+[[package]]
+name = "zenpsy-testkit"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "81034e64de74bf243d24599eef5f6bcddb706c238b5bbf9e8a05d9a2f1a0969f"
+dependencies = [
+ "bytemuck",
+ "how-far",
+ "how-far-along",
+ "how-far-really",
+ "whereat",
+ "zenpixels 0.6.0",
+ "zenpsy-api",
 ]
 
 [[package]]
@@ -8303,7 +8381,7 @@ dependencies = [
  "safe_unaligned_simd",
  "whereat",
  "zenblend",
- "zenpixels",
+ "zenpixels 0.2.16",
 ]
 
 [[package]]
@@ -8352,7 +8430,7 @@ dependencies = [
  "zenforks-cubecl",
  "zenmetrics-corpus",
  "zenmetrics-gpu-core",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zensim 0.3.0",
 ]
 
@@ -8366,7 +8444,7 @@ dependencies = [
  "tiff",
  "whereat",
  "zencodec",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenpixels-convert",
 ]
 
@@ -8400,7 +8478,7 @@ dependencies = [
  "thiserror 2.0.21",
  "whereat",
  "zencodec",
- "zenpixels",
+ "zenpixels 0.2.16",
  "zenpixels-convert",
  "zenyuv 0.1.3 (registry+https://github.com/rust-lang/crates.io-index)",
 ]

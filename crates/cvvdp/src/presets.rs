@@ -47,7 +47,12 @@
 //! ```
 
 use crate::params::{DisplayGeometry, DisplayModel, Eotf, Primaries};
-use std::collections::BTreeMap;
+use alloc::{
+    collections::BTreeMap,
+    format,
+    string::{String, ToString},
+};
+#[cfg(feature = "std")]
 use std::sync::OnceLock;
 
 const DISPLAY_MODELS_JSON: &str = include_str!("../data/display_models.json");
@@ -73,6 +78,10 @@ const COLOR_SPACES_JSON: &str = include_str!("../data/color_spaces.json");
 /// ```
 #[must_use]
 pub fn list_presets() -> &'static [&'static str] {
+    #[cfg(not(feature = "std"))]
+    return crate::display::DISPLAY_PRESET_NAMES;
+
+    #[cfg(feature = "std")]
     PRESET_NAMES.get_or_init(|| {
         let mut names: Vec<&'static str> = registry().display.keys().map(|s| s.as_str()).collect();
         // Leak the strings to get 'static — the JSON itself is
@@ -88,6 +97,7 @@ pub fn list_presets() -> &'static [&'static str] {
     })
 }
 
+#[cfg(feature = "std")]
 static PRESET_NAMES: OnceLock<Box<[&'static str]>> = OnceLock::new();
 
 impl DisplayModel {
@@ -114,7 +124,7 @@ impl DisplayModel {
     /// ```
     #[must_use]
     pub fn by_name(name: &str) -> Option<Self> {
-        registry().display.get(name).map(|p| p.display)
+        lookup(name).map(|p| p.display)
     }
 }
 
@@ -142,7 +152,7 @@ impl DisplayGeometry {
     /// ```
     #[must_use]
     pub fn by_name(name: &str) -> Option<Self> {
-        registry().display.get(name).and_then(|p| p.geometry)
+        lookup(name).and_then(|p| p.geometry)
     }
 }
 
@@ -156,6 +166,17 @@ struct Registry {
     display: BTreeMap<String, Preset>,
 }
 
+fn lookup(name: &str) -> Option<Preset> {
+    #[cfg(feature = "std")]
+    let registry = registry();
+    // The allocator-only build has no process-wide std::sync::OnceLock.
+    // Parse the same vendored data when constructing a preset.
+    #[cfg(not(feature = "std"))]
+    let registry = load_registry();
+    registry.display.get(name).copied()
+}
+
+#[cfg(feature = "std")]
 fn registry() -> &'static Registry {
     static REG: OnceLock<Registry> = OnceLock::new();
     REG.get_or_init(load_registry)
