@@ -2,7 +2,11 @@
 
 All notable changes to `cvvdp` are documented here.
 
-## [0.1.0] - 2026-12-09
+## [Unreleased]
+
+### QUEUED BREAKING CHANGES
+
+## [0.1.0] - 2026-12-10
 
 ### Added
 - Pure-Rust, `#![forbid(unsafe_code)]`, `no_std + alloc` CPU implementation of ColorVideoVDP (`pycvvdp` v0.5.7 parity within `<= 1e-3` JOD) with multi-arch SIMD via `archmage`, `magetypes`, and `magemath`.

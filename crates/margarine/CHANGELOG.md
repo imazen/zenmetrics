@@ -2,7 +2,11 @@
 
 All notable changes to `margarine` are documented here.
 
-## [0.1.0] - 2026-12-09
+## [Unreleased]
+
+### QUEUED BREAKING CHANGES
+
+## [0.1.0] - 2026-12-10
 
 ### Added
 - Initial crates.io release of `margarine`, a `#![forbid(unsafe_code)]`, row-streamed SIMD Malta Butteraugli-lineage perceptual distance metric (`simd-row-malta`, 128-row / 512-column strip geometry, primary max pooling plus 5-norm `max`/`p1`/`p2`/`p3`/`p6` reporting).
