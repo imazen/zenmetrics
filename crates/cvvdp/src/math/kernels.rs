@@ -42,10 +42,20 @@ macro_rules! kernels {
                 F32x8::<T>::blend(shifted.simd_eq(offset_v), exact_offset, result).store(out_chunk);
             }
 
-            // Scalar tail uses the policy scalar implementation:
-            // same offset / p / subtraction order, just element-wise.
-            for (xi, oi) in in_tail.iter().zip(out_tail.iter_mut()) {
-                *oi = P::scalar_pow(xi + offset, p) - offset_pow_p;
+            // Evaluate any partial tail via a padded token vector so every lane
+            // uses identical polynomial/FMA rounding regardless of slice width.
+            if !in_tail.is_empty() {
+                let rem = in_tail.len();
+                let mut pad = [0.0f32; $lanes];
+                pad[..rem].copy_from_slice(in_tail);
+                let x = F32x8::<T>::load_t(token, &pad);
+                let shifted = x + offset_v;
+                let raised = P::$pow(shifted, p);
+                let result = raised - offset_pow_p_v;
+                let mut out_pad = [0.0f32; $lanes];
+                F32x8::<T>::blend(shifted.simd_eq(offset_v), exact_offset, result)
+                    .store(&mut out_pad);
+                out_tail.copy_from_slice(&out_pad[..rem]);
             }
         }
 
@@ -60,8 +70,13 @@ macro_rules! kernels {
             for (in_chunk, out_chunk) in in_chunks.iter().zip(out_chunks.iter_mut()) {
                 P::$exp(F32x8::<T>::load_t(token, in_chunk)).store(out_chunk);
             }
-            for (xi, oi) in in_tail.iter().zip(out_tail.iter_mut()) {
-                *oi = P::scalar_exp(*xi);
+            if !in_tail.is_empty() {
+                let rem = in_tail.len();
+                let mut pad = [0.0f32; $lanes];
+                pad[..rem].copy_from_slice(in_tail);
+                let mut out_pad = [0.0f32; $lanes];
+                P::$exp(F32x8::<T>::load_t(token, &pad)).store(&mut out_pad);
+                out_tail.copy_from_slice(&out_pad[..rem]);
             }
         }
 
@@ -76,8 +91,13 @@ macro_rules! kernels {
             for (in_chunk, out_chunk) in in_chunks.iter().zip(out_chunks.iter_mut()) {
                 P::$ln(F32x8::<T>::load_t(token, in_chunk)).store(out_chunk);
             }
-            for (xi, oi) in in_tail.iter().zip(out_tail.iter_mut()) {
-                *oi = P::scalar_ln(*xi);
+            if !in_tail.is_empty() {
+                let rem = in_tail.len();
+                let mut pad = [1.0f32; $lanes];
+                pad[..rem].copy_from_slice(in_tail);
+                let mut out_pad = [0.0f32; $lanes];
+                P::$ln(F32x8::<T>::load_t(token, &pad)).store(&mut out_pad);
+                out_tail.copy_from_slice(&out_pad[..rem]);
             }
         }
 
@@ -97,8 +117,13 @@ macro_rules! kernels {
             for (in_chunk, out_chunk) in in_chunks.iter().zip(out_chunks.iter_mut()) {
                 P::$pow(F32x8::<T>::load_t(token, in_chunk), p).store(out_chunk);
             }
-            for (xi, oi) in in_tail.iter().zip(out_tail.iter_mut()) {
-                *oi = P::scalar_pow(*xi, p);
+            if !in_tail.is_empty() {
+                let rem = in_tail.len();
+                let mut pad = [1.0f32; $lanes];
+                pad[..rem].copy_from_slice(in_tail);
+                let mut out_pad = [0.0f32; $lanes];
+                P::$pow(F32x8::<T>::load_t(token, &pad), p).store(&mut out_pad);
+                out_tail.copy_from_slice(&out_pad[..rem]);
             }
         }
 
@@ -271,8 +296,18 @@ macro_rules! kernels {
                 let result = P::$pow(shifted, p) - offset_pow_p_v;
                 F32x8::<T>::blend(shifted.simd_eq(offset_v), exact_offset, result).store(o_chunk);
             }
-            for ((oi, xi), yi) in o_tail.iter_mut().zip(x_tail.iter()).zip(y_tail.iter()) {
-                *oi = P::scalar_pow((*xi - *yi).abs() + offset, p) - offset_pow_p;
+            if !o_tail.is_empty() {
+                let rem = o_tail.len();
+                let mut xp = [0.0f32; $lanes];
+                let mut yp = [0.0f32; $lanes];
+                xp[..rem].copy_from_slice(x_tail);
+                yp[..rem].copy_from_slice(y_tail);
+                let d = (F32x8::<T>::load_t(token, &xp) - F32x8::<T>::load_t(token, &yp)).abs();
+                let shifted = d + offset_v;
+                let result = P::$pow(shifted, p) - offset_pow_p_v;
+                let mut op = [0.0f32; $lanes];
+                F32x8::<T>::blend(shifted.simd_eq(offset_v), exact_offset, result).store(&mut op);
+                o_tail.copy_from_slice(&op[..rem]);
             }
         }
 
@@ -765,9 +800,27 @@ macro_rules! kernels {
                         let rq = P::$pow(mq, qs[c]) - off_q_v[c];
                         F32x8::<T>::blend(mq.simd_eq(offset_v), exact_q[c], rq).store(&mut tmc[i]);
                     }
-                    for i in 0..tt.len() {
-                        pwt[i] = P::scalar_pow((tt[i] - rt[i]).abs() + offset, p) - offset_pow_p;
-                        tmt[i] = P::scalar_pow(mt[i] + offset, qs[c]) - offset_pow_qs[c];
+                    if !tt.is_empty() {
+                        let rem = tt.len();
+                        let mut tp = [0.0f32; $lanes];
+                        let mut rp_pad = [0.0f32; $lanes];
+                        let mut mp = [0.0f32; $lanes];
+                        tp[..rem].copy_from_slice(tt);
+                        rp_pad[..rem].copy_from_slice(rt);
+                        mp[..rem].copy_from_slice(mt);
+                        let sh = (F32x8::<T>::load_t(token, &tp)
+                            - F32x8::<T>::load_t(token, &rp_pad))
+                        .abs()
+                            + offset_v;
+                        let rp = P::$pow(sh, p) - off_p_v;
+                        let mut pw_pad = [0.0f32; $lanes];
+                        F32x8::<T>::blend(sh.simd_eq(offset_v), exact_p, rp).store(&mut pw_pad);
+                        pwt.copy_from_slice(&pw_pad[..rem]);
+                        let mq = F32x8::<T>::load_t(token, &mp) + offset_v;
+                        let rq = P::$pow(mq, qs[c]) - off_q_v[c];
+                        let mut tm_pad = [0.0f32; $lanes];
+                        F32x8::<T>::blend(mq.simd_eq(offset_v), exact_q[c], rq).store(&mut tm_pad);
+                        tmt.copy_from_slice(&tm_pad[..rem]);
                     }
                 }
                 let one = F32x8::<T>::splat_t(token, 1.0);
