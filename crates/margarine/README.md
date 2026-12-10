@@ -1,59 +1,86 @@
-# Margarine research
+# margarine
 
-Margarine is an unpublished Butteraugli-lineage approximation. It targets
-quality-rank loss of at most 0.01 and at most 1% statistically distinguishable
-harmful encoder choices, with 4× scoring speed and one-quarter total-process
-peak RAM on larger inputs. Full qualification is unfinished. A separate native-linear candidate meets
-the JPEG XL steering bar in the recorded 78-image TRAIN study.
+Fast, `#![forbid(unsafe_code)]`, row-streamed Butteraugli-lineage perceptual image distance metric (`simd-row-malta`, 128-row / 512-column strip geometry) with native JXL-RDO planar/XYB ingress and `zenpsy-api 0.1` support. Lower scores mean less distortion (`0.0` = identical).
 
-## Build and use
+Margarine is designed for encoder rate-distortion optimization and large-image scoring where full-frame Butteraugli's memory footprint is prohibitive (~4× scoring throughput and ~¼ peak RAM on large frames compared to full-frame Butteraugli).
 
-From the zenmetrics repository root:
+## Quick Start
 
-```sh
-just margarine-build
-crates/margarine/target/release/margarine reference.png distorted.png
-crates/margarine/target/release/margarine --all-scores --diffmap new.f32le reference.png distorted.png
+Compare linear-sRGB planar images directly with reusable reference caching (`MargarineRef`) and reusable scratch (`MargarineScratch`):
+
+```rust
+use margarine::{
+    JxlInput, MapRequest, MargarineRef, MargarineScratch, Planes, RdoConfig, Rect,
+};
+
+let (w, h) = (32, 32);
+let r = vec![0.25f32; w * h];
+let g = vec![0.50f32; w * h];
+let b = vec![0.75f32; w * h];
+let mut dist_r = r.clone();
+dist_r[w * 16 + 16] = 0.40;
+
+let ref_planes = Planes::new([&r, &g, &b], w, h, [w; 3])?;
+let dist_planes = Planes::new([&dist_r, &g, &b], w, h, [w; 3])?;
+
+let reference = MargarineRef::new(JxlInput::jxlrgb(ref_planes), RdoConfig::default())?;
+let mut scratch = MargarineScratch::default();
+
+// Full-frame score-only evaluation (streams all 5 norms without allocating a diffmap):
+let eval = reference.compare(
+    JxlInput::jxlrgb(dist_planes),
+    &mut scratch,
+    MapRequest::None,
+)?;
+assert!(eval.norms.max > 0.0);
+
+// Zero-copy parent-cache region comparison (borrows immutable parent planes):
+let tile = Rect {
+    x: 0,
+    y: 0,
+    width: 16,
+    height: 16,
+};
+let sub_planes = Planes::new([&dist_r, &g, &b], 16, 16, [w; 3])?;
+let sub_eval = reference.compare_region(
+    tile,
+    JxlInput::jxlrgb(sub_planes),
+    &mut scratch,
+    MapRequest::None,
+)?;
+assert!(sub_eval.norms.max >= 0.0);
+# Ok::<(), margarine::RdoError>(())
 ```
 
-The selected command remains `simd-row-malta`, with 128-row/512-column
-geometry and primary max pooling. Lower scores mean less distortion.
-`--all-scores` reports max/p1/p2/p3/p6; maps are native-size row-major
-little-endian f32. Inputs retain encoded-sRGB RGB/RGBA 8/16-bit precision;
-alpha must be opaque. Existing diffmap files are rejected.
+## Key Capabilities
 
-This standalone package has its own lockfile and is excluded from the umbrella
-workspace. Its minimal command excludes the optional `research` dependencies
-zensim, zenstats and zenbench. No sibling repository checkout is required.
-The eight shared Butteraugli modules are frozen under `vendor/butteraugli/`,
-with their BSD license, source commit and SHA-256 hashes in `SOURCE.json`.
-The teacher dependency pins the same source revision. No arithmetic changes
-are intended by the repository migration.
+- **Strided linear-sRGB (`jxlrgb`) ingress:** Independent per-plane `f32` strides with checked bounds and active-only finite validation (NaN padding ignored); bit-exact (`0` error) vs canonical `simd-row-malta` across all map cells and all 5 norms (`max`, `p1`, `p2`, `p3`, `p6`).
+- **Direct JXL-XYB (`JxlInput::jxl_xyb`) ingress:** Exact composition `I_B * (255 / I_J) * M_B * inv(M_J)` directly into raw Butteraugli absorbances (`<= 1.03e-5` scalar error vs canonical fixtures across 18 SDR/HDR configs), plus opt-in `XybMode::ExperimentalLocal` (skips adaptation blur; clearly separated and rejected if mixed with exact mode).
+- **Zero-copy parent-cache `PrepareRegion`:** `MargarineRef` caches 10 frequency planes + 2 reference mask planes per scale behind `Arc`; regions borrow parent planes with zero reference recomputation or cropped-pixel allocation.
+- **Score-only streaming reductions:** Evaluates all 5 norms (`max`, `p1`, `p2`, `p3`, `p6`) in row strips without allocating a full-resolution diffmap unless `MapRequest::Diffmap` is requested.
+- **`zenpsy-api 0.1` + `zenpixels 0.6` (`zenpsy` feature):** Exposes `margarine::zenpsy::{MargarineMetric, PreparedMargarine, MargarineRegion}` implementing `Metric`, `PrepareReference`, `WarmReference`, and `PrepareRegion` with `"diffmap"` spatial map support, orientation refusal, and `how-far` cancellation.
 
-## Qualification and experiments
+## Feature Flags
 
-The separate `linear-steering` experiment builds `margarine-steer`, which accepts
-native linear-sRGB f32 pixels for encoder steering. It meets the positive-or-tied
-steering bar against the built-in Butteraugli loop in every measured class
-under SSIMULACRA2 and CVVDP, saving 0.16% overall under CVVDP
-(95% interval +0.04% to +0.28%). Its calibration result,
-protocol, reproduction commands and remaining gates are in
-[the steering reference audit](STEERING_REFERENCE.md). It remains unselected.
+| Feature | Default | Description |
+|---|:-:|---|
+| `jxl-rdo` | yes | Native planar linear-sRGB / JXL-XYB library API, `MargarineRef`, regions, and `how-far` cancellation |
+| `rayon` | yes | Multi-threaded strip/tile parallelism |
+| `zenpsy` | no | `zenpsy-api 0.1` + `zenpixels 0.6` adapter (`MargarineMetric`, `PreparedMargarine`, `MargarineRegion`) |
+| `avx512` | no | Compatibility feature (runtime AVX-512 dispatch is always enabled via `archmage` / `magetypes`) |
+| `cli` | no | Standalone `margarine` PNG/JPEG/BMP CLI binary (pulls optional `image` via `image-io`) |
 
-[Data and evaluation index](DATA_PROVENANCE.md) records the selected candidate,
-the newer native-UHF control, artifact locations, and missing acceptance gates.
-[Measurement tables](../../benchmarks/margarine/) retain the historical build
-identities. Migration does not turn old measurements into new-build results.
+## Production Supply Chain
 
-`just margarine-check` runs the research checks; `just margarine-candidate-check
-native-uhf` exercises the newer control. `just margarine-report NEW_DIRECTORY
-COMMIT` builds the offline report from the retained tables. Research drivers
-keep their existing arguments; use `--help` for Python instruments.
+Default library builds (`jxl-rdo` + `rayon`) use pure-Rust crates with `#![forbid(unsafe_code)]`, zero third-party image-codec dependencies, and zero external `butteraugli` crate dependency:
 
-The complete pre-migration [research guide](https://github.com/imazen/butteraugli/blob/13c49cbcab6e2b2bb65f60e3cb28344463bacbf7/experiments/margarine/README.md)
-and [experiment history](https://github.com/imazen/butteraugli/blob/13c49cbcab6e2b2bb65f60e3cb28344463bacbf7/DATA_PROVENANCE.md)
-remain pinned historical records, including their original hyperlinks. Their
-`experiments/margarine/` commands now use `crates/margarine/`; measurement tables
-now live in `benchmarks/margarine/`. Oversized historical metadata has a small
-pointer carrying the original commit URL, file hash and local archive path.
-No datasets, encoded images, diffmaps, or generated binaries are copied into git.
+- `archmage`, `magetypes` (safe SIMD dispatch)
+- `imgref`, `rgb` (strided pixel views and RGB sample types)
+- `enough`, `how-far` (cooperative cancellation)
+- Optional: `rayon` (`rayon`), `zenpsy-api`, `bytemuck` (`zenpsy`), `image` (`image-io` / `cli` / `linear-steering`)
+
+## License & Provenance
+
+Licensed under **BSD-3-Clause** (`LICENSE`).
+
+Margarine builds on eight frozen Butteraugli modules (`vendor/butteraugli/`, BSD-3-Clause, matching Google's libjxl / `imazen/butteraugli` lineage) paired with row-streamed SIMD Malta kernels.

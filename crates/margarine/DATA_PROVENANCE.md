@@ -111,3 +111,19 @@ Bcheck2 hashes and all 14,898 earlier rows under each of five judges; only
 DVIFM's row-number field is excluded. `MANIFEST.json` records source and file
 hashes. This is an encoder-steering evaluation on TRAIN images, with no human
 label evaluation and no new rank/encoder-choice/speed/RSS qualification.
+
+## JXL-RDO library experiment (2026-12-04)
+
+The opt-in library uses the frozen row-Malta kernels with native planar RGB or
+standard/default JXL-XYB ingress. The exact algebraic bridge is separate from
+the experimental local-adaptation mode. Cached reference preparation stores
+both scales' frequency and reference mask planes; scoring can reduce rows
+without constructing a final map. Parent-cache regions retain reference context.
+
+The deterministic synthetic/textured fixtures in `rdo_bench.rs` use three actual
+sizes (64×64, 256×256, 1031×769), six integer distortion amplitudes and no corpus
+images, labels, encoders or learned constants. Scalar-only measurements and
+all five scalar witnesses are retained in
+[the dated tables](../../benchmarks/margarine/jxl-rdo_2026-12-04/).
+[JXL_RDO.md](JXL_RDO.md) records the measured machine, protocol, source identities,
+parity bounds and limitations. No training or corpus qualification is claimed.

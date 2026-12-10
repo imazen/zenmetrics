@@ -1,10 +1,10 @@
 //! Pull frequency rows through bounded caches, retaining overlap across scoring
 //! strips. Shared Gaussian coefficients, nonlinearities and Malta scoring remain
 //! the contract; this is an experimental execution schedule.
+use crate::ButteraugliParams;
 #[cfg(any(not(feature = "simd-opsin"), test))]
 use crate::opsin;
 use crate::{blur, consts::*, diff, image, ingress, psycho, stream_blur, strips};
-use butteraugli::ButteraugliParams;
 use std::error::Error;
 
 type Row = Vec<f32>;
@@ -32,16 +32,34 @@ struct Node {
     cache: Vec<Option<(usize, Row)>>,
     generated: usize,
 }
-struct Graph<'a, 'b> {
-    input: &'a ingress::EncodedRows<'b>,
+pub(crate) trait RowSource: Sync {
+    fn size(&self) -> (usize, usize);
+    fn row(&self, y: usize, factor: usize, out: [&mut [f32]; 3]);
+    fn opsin(&self, a: &[f32], b: &[f32], intensity: f32, w: usize, out: &mut [f32]) {
+        opsin_row(a, b, intensity, w, out);
+    }
+    fn cheap(&self) -> bool {
+        false
+    }
+}
+impl RowSource for ingress::EncodedRows<'_> {
+    fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+    fn row(&self, y: usize, factor: usize, out: [&mut [f32]; 3]) {
+        self.linear_planar_row(y, factor, out);
+    }
+}
+pub(crate) struct Graph<'a> {
+    input: &'a dyn RowSource,
     factor: usize,
     intensity: f32,
     nodes: Vec<Node>,
     kernels: Vec<(Vec<f32>, Vec<f32>)>,
     output: usize,
 }
-impl<'a, 'b> Graph<'a, 'b> {
-    fn new(input: &'a ingress::EncodedRows<'b>, factor: usize, intensity: f32) -> Self {
+impl<'a> Graph<'a> {
+    pub(crate) fn new(input: &'a dyn RowSource, factor: usize, intensity: f32) -> Self {
         let mut g = Self {
             input,
             factor,
@@ -50,8 +68,8 @@ impl<'a, 'b> Graph<'a, 'b> {
             kernels: Vec::new(),
             output: 0,
         };
-        let w = input.width.div_ceil(factor);
-        let h = input.height.div_ceil(factor);
+        let w = input.size().0.div_ceil(factor);
+        let h = input.size().1.div_ceil(factor);
         let rgb = g.add(Op::Input, [w, h, 3, 1, 0]);
         let weights = blur::compute_separable5_weights(1.2);
         let horizontal = g.add(Op::MirrorH(rgb, weights), [w, h, 3, 1, 0]);
@@ -186,8 +204,7 @@ impl<'a, 'b> Graph<'a, 'b> {
             Op::Input => {
                 let (r, gb) = out.split_at_mut(w);
                 let (g, b) = gb.split_at_mut(w);
-                self.input
-                    .linear_planar_row(y * self.factor, self.factor, [r, g, b]);
+                self.input.row(y * self.factor, self.factor, [r, g, b]);
             }
             Op::MirrorH(source, weights) => {
                 self.ensure(source, y);
@@ -211,9 +228,10 @@ impl<'a, 'b> Graph<'a, 'b> {
             }
             Op::Opsin(a, b) => {
                 self.ensure(a, y);
+                let b = if self.input.cheap() { a } else { b };
                 self.ensure(b, y);
                 let (a, b) = (self.cached(a, y), self.cached(b, y));
-                opsin_row(a, b, self.intensity, w, &mut out);
+                self.input.opsin(a, b, self.intensity, w, &mut out);
             }
             Op::Reduce(source, factor) => {
                 let sw = self.nodes[source].width;
@@ -304,7 +322,26 @@ impl<'a, 'b> Graph<'a, 'b> {
         self.nodes[id].cache[slot] = Some((y, out));
         self.nodes[id].generated += 1;
     }
-    fn prepare(&mut self, y0: usize, y1: usize, pool: &image::BufferPool) -> psycho::PsychoImage {
+    pub(crate) fn prepare(
+        &mut self,
+        y0: usize,
+        y1: usize,
+        pool: &image::BufferPool,
+    ) -> psycho::PsychoImage {
+        match self.prepare_rows(y0, y1, pool, || Ok::<_, core::convert::Infallible>(())) {
+            Ok(result) => result,
+            Err(error) => match error {},
+        }
+    }
+    /// Observe completed frequency rows without adding a progress dependency to
+    /// the canonical binaries. The caller owns reporting and cancellation.
+    pub(crate) fn prepare_rows<E>(
+        &mut self,
+        y0: usize,
+        y1: usize,
+        pool: &image::BufferPool,
+        mut row_done: impl FnMut() -> Result<(), E>,
+    ) -> Result<psycho::PsychoImage, E> {
         let w = self.nodes[self.output].width;
         let mut result = psycho::PsychoImage::from_pool(w, y1 - y0, pool);
         for y in y0..y1 {
@@ -320,8 +357,9 @@ impl<'a, 'b> Graph<'a, 'b> {
                     .row_mut(y - y0)
                     .copy_from_slice(&row[c * w..(c + 1) * w]);
             }
+            row_done()?;
         }
-        result
+        Ok(result)
     }
 }
 fn mirror(mut x: isize, size: usize) -> usize {
@@ -651,6 +689,11 @@ pub(super) fn compute_geometry_send(
         pnorm_3,
         diffmap: Some(map),
     })
+}
+
+#[cfg(feature = "jxl-rdo")]
+pub(crate) fn encoded_opsin(a: &[f32], b: &[f32], intensity: f32, w: usize, out: &mut [f32]) {
+    opsin_row(a, b, intensity, w, out);
 }
 
 #[cfg(test)]

@@ -1,0 +1,41 @@
+# margarine public API — additions from non-default features
+# features: avx512,jxl-rdo,rayon,zenpsy
+# (regenerated on every `cargo test` by zenutils-apidoc; ZEN_API_DOC=check verifies, =off skips).
+# Encodings: crate-name prefix stripped; auto traits collapse to a
+# count + exceptions; trait impls collapse to one roster line per
+# type (method signatures live at the trait definition); blanket
+# impls omitted; re-export duplicates annotated `[also: path]`.
+# DO NOT EDIT BY HAND — commit regenerated changes with the code.
+
+## summary
+#
+#   pub modules                                 1
+#   pub types (struct/enum/trait/alias)         3
+#   struct fields                               1
+#   trait roster entries (type × trait)         6
+#   auto-trait-complete types                   1
+#   auto-trait exceptions                       2
+#
+# per-module pub lines:
+#   (root)                            1
+#   zenpsy                            4
+
+## items (5 lines)
+
+pub mod zenpsy
+pub struct zenpsy::MargarineMetric
+pub zenpsy::MargarineMetric::config: RdoConfig
+pub struct zenpsy::MargarineRegion<'a>
+pub struct zenpsy::PreparedMargarine
+
+## trait impls (3 types)
+
+zenpsy::MargarineMetric: Default, zenpsy_api::metric::Metric, zenpsy_api::metric::PrepareReference
+zenpsy::MargarineRegion<'_>: zenpsy_api::metric::WarmReference
+zenpsy::PreparedMargarine: zenpsy_api::metric::PrepareRegion, zenpsy_api::metric::WarmReference
+
+## auto traits
+
+1 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
+zenpsy::MargarineRegion<'a>: !Freeze
+zenpsy::PreparedMargarine: !Freeze

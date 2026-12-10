@@ -43,19 +43,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
-name = "butteraugli"
-version = "0.9.4"
-source = "git+https://github.com/imazen/butteraugli?rev=13c49cbcab6e2b2bb65f60e3cb28344463bacbf7#13c49cbcab6e2b2bb65f60e3cb28344463bacbf7"
-dependencies = [
- "archmage",
- "enough",
- "imgref",
- "magetypes",
- "rayon",
- "rgb",
-]
-
-[[package]]
 name = "bytemuck"
 version = "1.25.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -188,7 +175,6 @@ name = "iqa-margarine-validation"
 version = "0.0.0"
 dependencies = [
  "archmage",
- "butteraugli",
  "enough",
  "image",
  "imgref",
