@@ -16,7 +16,9 @@
 //! Correlated criteria (PLCC and Z-RMSE after the same map, say) count
 //! separately, so declare the criterion list with the result.
 
-use crate::panel::ranks;
+use std::collections::BTreeMap;
+
+use crate::panel::{kendall_tau, ranks, spearman};
 
 /// Which direction of a criterion is better.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +144,249 @@ pub fn consensus(ranks: &[Vec<f64>]) -> Result<Consensus, ConsensusError> {
     })
 }
 
+/// Weighted or family-balanced rank aggregation result.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct WeightedConsensus {
+    /// Weighted mean rank per item (1 = best).
+    pub weighted_rank: Vec<f64>,
+    /// Final competition rank per item (1 = best).
+    pub rank: Vec<usize>,
+    /// Normalized criterion weights summing to `1.0`.
+    pub normalized_weights: Vec<f64>,
+}
+
+/// Aggregate per-criterion best-first ranks with non-negative criterion weights.
+///
+/// Weights are normalized to sum to `1.0`. Refuses empty, ragged, negative, all-zero,
+/// or non-finite inputs.
+pub fn weighted_rank_aggregation(
+    ranks: &[Vec<f64>],
+    weights: &[f64],
+) -> Result<WeightedConsensus, ConsensusError> {
+    let n_items = ranks.first().map(Vec::len).unwrap_or(0);
+    if n_items == 0 || ranks.len() != weights.len() {
+        return Err(ConsensusError::Empty);
+    }
+    let mut w_sum = 0.0;
+    for (c, (r, &w)) in ranks.iter().zip(weights).enumerate() {
+        if r.len() != n_items {
+            return Err(ConsensusError::Ragged { index: c });
+        }
+        if !w.is_finite() || w < 0.0 {
+            return Err(ConsensusError::NonFinite {
+                criterion: c,
+                item: 0,
+            });
+        }
+        if let Some(item) = r.iter().position(|v| !v.is_finite()) {
+            return Err(ConsensusError::NonFinite { criterion: c, item });
+        }
+        w_sum += w;
+    }
+    if w_sum <= 0.0 {
+        return Err(ConsensusError::Empty);
+    }
+    let norm_w: Vec<f64> = weights.iter().map(|&w| w / w_sum).collect();
+    let mut weighted_rank = vec![0.0f64; n_items];
+    for (r, &w) in ranks.iter().zip(&norm_w) {
+        for (dst, &rk) in weighted_rank.iter_mut().zip(r) {
+            *dst += w * rk;
+        }
+    }
+    let mut order: Vec<usize> = (0..n_items).collect();
+    order.sort_by(|&a, &b| {
+        weighted_rank[a]
+            .total_cmp(&weighted_rank[b])
+            .then(a.cmp(&b))
+    });
+    let mut rank = vec![0usize; n_items];
+    for (pos, &i) in order.iter().enumerate() {
+        rank[i] = if pos > 0 && (weighted_rank[order[pos - 1]] - weighted_rank[i]).abs() < 1e-12 {
+            rank[order[pos - 1]]
+        } else {
+            pos + 1
+        };
+    }
+    Ok(WeightedConsensus {
+        weighted_rank,
+        rank,
+        normalized_weights: norm_w,
+    })
+}
+
+/// Family-balanced rank aggregation: assigns equal total weight `1 / F` to each distinct
+/// criterion family and splits that weight evenly among criteria in the family so large
+/// correlated families (e.g. multiple rank correlations) do not dominate smaller families.
+pub fn family_balanced_rank(
+    ranks: &[Vec<f64>],
+    families: &[&str],
+) -> Result<WeightedConsensus, ConsensusError> {
+    if ranks.is_empty() || ranks.len() != families.len() {
+        return Err(ConsensusError::Empty);
+    }
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for &fam in families {
+        *counts.entry(fam).or_insert(0) += 1;
+    }
+    let n_fam = counts.len() as f64;
+    let weights: Vec<f64> = families
+        .iter()
+        .map(|&fam| 1.0 / (n_fam * counts[fam] as f64))
+        .collect();
+    weighted_rank_aggregation(ranks, &weights)
+}
+
+/// Non-dominated Pareto front ranking across multiple criteria (front `1` = Pareto-optimal).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ParetoRanking {
+    /// Pareto front index per item (`1` = non-dominated frontier, `2` = second layer, ...).
+    pub front: Vec<usize>,
+    /// Number of items strictly dominating item `i`.
+    pub dominated_by_count: Vec<usize>,
+    /// Indices of items on the Pareto-optimal frontier (`front == 1`).
+    pub frontier_indices: Vec<usize>,
+}
+
+/// Non-dominated sorting across `scores[criterion][item]` with per-criterion [`Better`] directions.
+///
+/// Item `a` dominates item `b` iff `a` is at least as good as `b` on every criterion and strictly
+/// better on at least one. Suitable for both multi-criterion accuracy Pareto and accuracy-vs-cost
+/// (latency, memory) Pareto selection.
+pub fn pareto_rank(
+    scores: &[Vec<f64>],
+    better: &[Better],
+) -> Result<ParetoRanking, ConsensusError> {
+    let n_items = scores.first().map(Vec::len).unwrap_or(0);
+    if n_items == 0 || scores.len() != better.len() {
+        return Err(ConsensusError::Empty);
+    }
+    let mut oriented: Vec<Vec<f64>> = Vec::with_capacity(scores.len());
+    for (c, (row, &dir)) in scores.iter().zip(better).enumerate() {
+        if row.len() != n_items {
+            return Err(ConsensusError::Ragged { index: c });
+        }
+        if let Some(item) = row.iter().position(|v| !v.is_finite()) {
+            return Err(ConsensusError::NonFinite { criterion: c, item });
+        }
+        let sign = match dir {
+            Better::Higher => 1.0,
+            Better::Lower => -1.0,
+        };
+        oriented.push(row.iter().map(|&v| sign * v).collect());
+    }
+
+    let k = oriented.len();
+    let dominates = |a: usize, b: usize| -> bool {
+        let mut strict = false;
+        for c in 0..k {
+            if oriented[c][a] < oriented[c][b] {
+                return false;
+            }
+            if oriented[c][a] > oriented[c][b] {
+                strict = true;
+            }
+        }
+        strict
+    };
+
+    let mut dominated_by_count = vec![0usize; n_items];
+    for i in 0..n_items {
+        for j in 0..n_items {
+            if i != j && dominates(j, i) {
+                dominated_by_count[i] += 1;
+            }
+        }
+    }
+
+    // Peel Pareto fronts iteratively (NSGA-II non-dominated sorting)
+    let mut front = vec![0usize; n_items];
+    let mut remaining: Vec<usize> = (0..n_items).collect();
+    let mut layer = 1usize;
+    while !remaining.is_empty() {
+        let mut current = Vec::new();
+        for &i in &remaining {
+            let is_dom = remaining.iter().any(|&j| j != i && dominates(j, i));
+            if !is_dom {
+                current.push(i);
+            }
+        }
+        for &i in &current {
+            front[i] = layer;
+        }
+        remaining.retain(|i| front[*i] == 0);
+        layer += 1;
+    }
+
+    let frontier_indices: Vec<usize> = (0..n_items).filter(|&i| front[i] == 1).collect();
+    Ok(ParetoRanking {
+        front,
+        dominated_by_count,
+        frontier_indices,
+    })
+}
+
+/// Pairwise rank agreement and redundancy diagnostics across evaluation criteria.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct CriterionAgreement {
+    /// Pairwise Spearman rank correlation `C × C` between criteria (oriented higher = better).
+    pub spearman: Vec<Vec<f64>>,
+    /// Pairwise Kendall tau-b rank correlation `C × C` between criteria (oriented higher = better).
+    pub kendall: Vec<Vec<f64>>,
+    /// Unordered criterion index pairs `(i, j)` with `spearman[i][j] >= 0.95` (high redundancy).
+    pub redundant_pairs: Vec<(usize, usize, f64)>,
+}
+
+/// Compute pairwise Spearman & Kendall agreement matrices across criteria `scores[criterion][item]`,
+/// oriented consistently onto "higher = better" using `better`.
+pub fn criterion_agreement_matrix(
+    scores: &[Vec<f64>],
+    better: &[Better],
+) -> Result<CriterionAgreement, ConsensusError> {
+    let n_items = scores.first().map(Vec::len).unwrap_or(0);
+    if n_items == 0 || scores.len() != better.len() {
+        return Err(ConsensusError::Empty);
+    }
+    let mut oriented = Vec::with_capacity(scores.len());
+    for (c, (row, &dir)) in scores.iter().zip(better).enumerate() {
+        if row.len() != n_items {
+            return Err(ConsensusError::Ragged { index: c });
+        }
+        if let Some(item) = row.iter().position(|v| !v.is_finite()) {
+            return Err(ConsensusError::NonFinite { criterion: c, item });
+        }
+        let sign = match dir {
+            Better::Higher => 1.0,
+            Better::Lower => -1.0,
+        };
+        oriented.push(row.iter().map(|&v| sign * v).collect::<Vec<_>>());
+    }
+    let c = oriented.len();
+    let mut sp = vec![vec![1.0f64; c]; c];
+    let mut kt = vec![vec![1.0f64; c]; c];
+    let mut redundant_pairs = Vec::new();
+    for i in 0..c {
+        for j in (i + 1)..c {
+            let s = spearman(&oriented[i], &oriented[j]);
+            let k = kendall_tau(&oriented[i], &oriented[j]);
+            sp[i][j] = s;
+            sp[j][i] = s;
+            kt[i][j] = k;
+            kt[j][i] = k;
+            if s.is_finite() && s >= 0.95 {
+                redundant_pairs.push((i, j, s));
+            }
+        }
+    }
+    Ok(CriterionAgreement {
+        spearman: sp,
+        kendall: kt,
+        redundant_pairs,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,5 +450,35 @@ mod tests {
                 item: 1
             })
         );
+    }
+
+    #[test]
+    fn family_balanced_pareto_and_redundancy_work() {
+        let r = vec![
+            vec![2.0, 1.0, 3.0],
+            vec![2.0, 1.0, 3.0],
+            vec![2.0, 1.0, 3.0],
+            vec![1.0, 2.0, 3.0],
+        ];
+        let fb = family_balanced_rank(&r, &["conv", "conv", "conv", "uae"]).unwrap();
+        assert!((fb.weighted_rank[0] - 1.5).abs() < 1e-12);
+        assert!((fb.weighted_rank[1] - 1.5).abs() < 1e-12);
+        assert_eq!(fb.rank, vec![1, 1, 3]);
+
+        let scores = vec![vec![0.95, 0.90, 0.85, 0.88], vec![100.0, 20.0, 50.0, 120.0]];
+        let pr = pareto_rank(&scores, &[Better::Higher, Better::Lower]).unwrap();
+        assert_eq!(pr.frontier_indices, vec![0, 1]);
+        assert_eq!(pr.front[0], 1);
+        assert_eq!(pr.front[1], 1);
+        assert!(pr.front[2] >= 2);
+        assert!(pr.front[3] >= 2);
+
+        let ag = criterion_agreement_matrix(
+            &[vec![0.9, 0.8, 0.7, 0.6], vec![0.1, 0.2, 0.3, 0.4]],
+            &[Better::Higher, Better::Lower],
+        )
+        .unwrap();
+        assert!((ag.spearman[0][1] - 1.0).abs() < 1e-12);
+        assert_eq!(ag.redundant_pairs.len(), 1);
     }
 }
