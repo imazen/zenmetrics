@@ -1031,4 +1031,212 @@ mod tests {
             assert_close(out[i], (x + offset).powf(p) - offset_pow_p, i, "vec resize");
         }
     }
+
+    #[test]
+    fn mask_fold_pool_and_safe_pow_are_bit_exact_across_slice_partitions() {
+        const N: usize = 64;
+        let offset = 1e-5_f32;
+        let p = 2.26_f32;
+        let offset_pow_p = offset.powf(p);
+        let qs = [1.3_f32, 2.1_f32, 3.7_f32];
+        let offset_pow_qs = qs.map(|q| offset.powf(q));
+        let w = [[1.0_f32, 0.25, 0.1], [0.2, 1.0, 0.3], [0.15, 0.35, 1.0]];
+        let d_max = 100.0_f32;
+
+        let mut s = 0x51a7_c0de_u32;
+        let mut prng = || {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            (s >> 8) as f32 / (1u32 << 24) as f32
+        };
+
+        let mut t: [[f32; N]; 3] = [[0.0; N]; 3];
+        let mut r: [[f32; N]; 3] = [[0.0; N]; 3];
+        let mut mm: [[f32; N]; 3] = [[0.0; N]; 3];
+        for c in 0..3 {
+            for i in 0..N {
+                let rv = (prng() - 0.5) * 40.0;
+                r[c][i] = rv;
+                // Include exact zero-diff pixels (`t == r`) and non-zero diffs.
+                t[c][i] = if i % 9 == c {
+                    rv
+                } else {
+                    rv + (prng() - 0.5) * 20.0
+                };
+                mm[c][i] = if i % 11 == c { 0.0 } else { prng() * 50.0 };
+            }
+        }
+
+        let mut whole_sp = [0.0_f32; N];
+        safe_pow_with_offset_into(&mm[0], &mut whole_sp, offset, p, offset_pow_p);
+
+        let mut whole_adp = [0.0_f32; N];
+        vabs_diff_pow_into(&mut whole_adp, &t[0], &r[0], offset, p, offset_pow_p);
+
+        let mut whole_mfp = [[0.0_f32; N]; 3];
+        {
+            let [d0, d1, d2] = &mut whole_mfp;
+            mask_fold_pool_into(
+                [d0, d1, d2],
+                [&t[0], &t[1], &t[2]],
+                [&r[0], &r[1], &r[2]],
+                [&mm[0], &mm[1], &mm[2]],
+                offset,
+                p,
+                offset_pow_p,
+                qs,
+                offset_pow_qs,
+                &w,
+                d_max,
+            );
+        }
+
+        let mut whole_mfp_scalar = [[0.0_f32; N]; 3];
+        {
+            let [d0, d1, d2] = &mut whole_mfp_scalar;
+            mask_fold_pool_scalar_t(
+                ScalarToken,
+                [d0, d1, d2],
+                [&t[0], &t[1], &t[2]],
+                [&r[0], &r[1], &r[2]],
+                [&mm[0], &mm[1], &mm[2]],
+                offset,
+                p,
+                offset_pow_p,
+                qs,
+                offset_pow_qs,
+                &w,
+                d_max,
+            );
+        }
+
+        // Exact zero-diff inputs must produce exact 0.0 outputs.
+        for c in 0..3 {
+            for i in 0..N {
+                if i % 9 == c {
+                    assert_eq!(whole_mfp[c][i], 0.0, "whole_mfp ch={c} i={i}");
+                    assert_eq!(whole_mfp_scalar[c][i], 0.0, "whole_mfp_scalar ch={c} i={i}");
+                }
+            }
+        }
+
+        for k in 1..N {
+            let mut split_sp = [0.0_f32; N];
+            safe_pow_with_offset_into(&mm[0][..k], &mut split_sp[..k], offset, p, offset_pow_p);
+            safe_pow_with_offset_into(&mm[0][k..], &mut split_sp[k..], offset, p, offset_pow_p);
+            for i in 0..N {
+                assert_eq!(
+                    whole_sp[i].to_bits(),
+                    split_sp[i].to_bits(),
+                    "safe_pow split k={k} i={i}"
+                );
+            }
+
+            let mut split_adp = [0.0_f32; N];
+            vabs_diff_pow_into(
+                &mut split_adp[..k],
+                &t[0][..k],
+                &r[0][..k],
+                offset,
+                p,
+                offset_pow_p,
+            );
+            vabs_diff_pow_into(
+                &mut split_adp[k..],
+                &t[0][k..],
+                &r[0][k..],
+                offset,
+                p,
+                offset_pow_p,
+            );
+            for i in 0..N {
+                assert_eq!(
+                    whole_adp[i].to_bits(),
+                    split_adp[i].to_bits(),
+                    "vabs_diff_pow split k={k} i={i}"
+                );
+            }
+
+            let mut split_mfp = [[0.0_f32; N]; 3];
+            {
+                let [d0, d1, d2] = &mut split_mfp;
+                mask_fold_pool_into(
+                    [&mut d0[..k], &mut d1[..k], &mut d2[..k]],
+                    [&t[0][..k], &t[1][..k], &t[2][..k]],
+                    [&r[0][..k], &r[1][..k], &r[2][..k]],
+                    [&mm[0][..k], &mm[1][..k], &mm[2][..k]],
+                    offset,
+                    p,
+                    offset_pow_p,
+                    qs,
+                    offset_pow_qs,
+                    &w,
+                    d_max,
+                );
+                mask_fold_pool_into(
+                    [&mut d0[k..], &mut d1[k..], &mut d2[k..]],
+                    [&t[0][k..], &t[1][k..], &t[2][k..]],
+                    [&r[0][k..], &r[1][k..], &r[2][k..]],
+                    [&mm[0][k..], &mm[1][k..], &mm[2][k..]],
+                    offset,
+                    p,
+                    offset_pow_p,
+                    qs,
+                    offset_pow_qs,
+                    &w,
+                    d_max,
+                );
+            }
+            for c in 0..3 {
+                for i in 0..N {
+                    assert_eq!(
+                        whole_mfp[c][i].to_bits(),
+                        split_mfp[c][i].to_bits(),
+                        "mask_fold_pool split k={k} ch={c} i={i}"
+                    );
+                }
+            }
+
+            let mut split_mfp_scalar = [[0.0_f32; N]; 3];
+            {
+                let [d0, d1, d2] = &mut split_mfp_scalar;
+                mask_fold_pool_scalar_t(
+                    ScalarToken,
+                    [&mut d0[..k], &mut d1[..k], &mut d2[..k]],
+                    [&t[0][..k], &t[1][..k], &t[2][..k]],
+                    [&r[0][..k], &r[1][..k], &r[2][..k]],
+                    [&mm[0][..k], &mm[1][..k], &mm[2][..k]],
+                    offset,
+                    p,
+                    offset_pow_p,
+                    qs,
+                    offset_pow_qs,
+                    &w,
+                    d_max,
+                );
+                mask_fold_pool_scalar_t(
+                    ScalarToken,
+                    [&mut d0[k..], &mut d1[k..], &mut d2[k..]],
+                    [&t[0][k..], &t[1][k..], &t[2][k..]],
+                    [&r[0][k..], &r[1][k..], &r[2][k..]],
+                    [&mm[0][k..], &mm[1][k..], &mm[2][k..]],
+                    offset,
+                    p,
+                    offset_pow_p,
+                    qs,
+                    offset_pow_qs,
+                    &w,
+                    d_max,
+                );
+            }
+            for c in 0..3 {
+                for i in 0..N {
+                    assert_eq!(
+                        whole_mfp_scalar[c][i].to_bits(),
+                        split_mfp_scalar[c][i].to_bits(),
+                        "mask_fold_pool_scalar split k={k} ch={c} i={i}"
+                    );
+                }
+            }
+        }
+    }
 }
