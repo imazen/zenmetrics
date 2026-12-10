@@ -9,6 +9,7 @@
 use crate::multiple::holm;
 use crate::panel::{mrr_h, pearson, spearman, two_sided_p};
 use crate::resample::{BootstrapConfig, Design, cluster_bootstrap};
+use crate::special::student_t_upper_tail;
 use crate::wilcoxon::wilcoxon_signed_rank;
 
 /// Qualitative outcome of comparing row metric `i` against column metric `j`.
@@ -251,9 +252,20 @@ pub fn pairwise_cluster_bootstrap_matrix(
     })
     .unwrap_or_default();
 
+    let mut uniq_src = source_ids.to_vec();
+    uniq_src.sort_unstable();
+    uniq_src.dedup();
+    let n_clusters = uniq_src.len();
+
     let mut upper = Vec::with_capacity(pairs.len());
     for (&(i, j), iv) in pairs.iter().zip(&intervals) {
-        upper.push((i, j, iv.estimate, iv.p_zero));
+        let p = if n_clusters >= 2 && iv.se.is_finite() && iv.se > 0.0 {
+            let t = (iv.estimate / iv.se).abs();
+            (2.0 * student_t_upper_tail(t, (n_clusters - 1) as f64)).clamp(0.0, 1.0)
+        } else {
+            iv.p_zero
+        };
+        upper.push((i, j, iv.estimate, p));
     }
     finalize_matrix(m, alpha, apply_holm, &upper)
 }
