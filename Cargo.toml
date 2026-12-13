@@ -506,9 +506,9 @@ butteraugli  = { path = "../../butteraugli/butteraugli" }
 zencodec     = { git = "https://github.com/imazen/zencodec", rev = "2031094449ad1177ff96461d7c4d586c7ed384e6" }
 # Staging patch for the companion ZenPsyAPI resource-planning PR in imazen/zenpixels;
 # remove once zenpsy-api / zenpsy-testkit with resource planning are published.
-zenpixels-06 = { package = "zenpixels", git = "https://github.com/imazen/zenpixels", rev = "45f05dc08d38f0faf70fc526ea4120b40fc69748" }
-zenpsy-api   = { git = "https://github.com/imazen/zenpixels", rev = "45f05dc08d38f0faf70fc526ea4120b40fc69748" }
-zenpsy-testkit = { git = "https://github.com/imazen/zenpixels", rev = "45f05dc08d38f0faf70fc526ea4120b40fc69748" }
+zenpixels-06 = { package = "zenpixels", git = "https://github.com/imazen/zenpixels", rev = "027f9c9359478cbcd450ccf48ff613b52648cbb2" }
+zenpsy-api   = { git = "https://github.com/imazen/zenpixels", rev = "027f9c9359478cbcd450ccf48ff613b52648cbb2" }
+zenpsy-testkit = { git = "https://github.com/imazen/zenpixels", rev = "027f9c9359478cbcd450ccf48ff613b52648cbb2" }
 # Phase 8f (2026-05-27): cubecl-* deps moved from [patch.crates-io] git
 # pins to [workspace.dependencies] package aliases at the top of this
 # file. The zenforks-cubecl-* crates.io publication makes the workspace-
