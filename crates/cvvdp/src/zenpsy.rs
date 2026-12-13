@@ -14,11 +14,13 @@ use crate::{Cvvdp as NativeCvvdp, CvvdpParams, Error, PYCVVDP_REFERENCE_VERSION}
 use alloc::vec;
 use alloc::vec::Vec;
 use zenpsy_api::helpers::{self, Assessment, MapData, RgbInput};
-use zenpsy_api::zenpixels::PixelRect;
+use zenpsy_api::zenpixels::{ColorSpace, Orientation, PixelRect, SampleLayout};
 use zenpsy_api::{
-    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameView, MapGrid, MapRequest,
-    MapView, Metric, MetricError, MetricId, MetricResult, PatchDecision, PatchSession,
-    PreparePatchSession, PrepareReference, ReferenceMemory, ResultMetricExt, Score, ScoreSpec,
+    BoundScope, Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameLayoutSpec,
+    FrameSpec, FrameView, MapGrid, MapRequest, MapView, MemoryAmount, MemoryFootprint, Metric,
+    MetricError, MetricId, MetricResult, OperationKind, OutputDelivery, PatchDecision,
+    PatchSession, PreparePatchSession, PrepareReference, ReferenceMemory, ResourcePlan,
+    ResourceQuery, ResultMetricExt, Score, ScoreSpec, StorageKind, ThreadingInformation,
     WarmReference, fail,
 };
 
@@ -366,7 +368,173 @@ impl CvvdpSpatial {
 /// Owned canonical CPU reference cache for [`CvvdpSpatial`].
 pub struct PreparedCvvdpSpatial {
     scorer: NativeCvvdp,
+    size: (u32, u32),
     scratch: [Vec<f32>; 3],
+}
+
+const BOUND_SLACK_BYTES: u64 = 128 * 1024;
+const MAX_PLANNED_DIM: u32 = 65_536;
+
+fn conservative_amount(estimate: u64) -> MemoryAmount {
+    let bound = estimate
+        .saturating_add(estimate / 8)
+        .saturating_add(BOUND_SLACK_BYTES);
+    MemoryAmount::bounded(estimate, bound)
+}
+
+fn pyramid_pixels(w: u64, h: u64) -> Option<u64> {
+    let mut total = 0u64;
+    let (mut cw, mut ch) = (w, h);
+    for _ in 0..16 {
+        total = total.checked_add(cw.checked_mul(ch)?)?;
+        if cw.min(ch) < 8 {
+            break;
+        }
+        cw = cw.div_ceil(2);
+        ch = ch.div_ceil(2);
+    }
+    Some(total)
+}
+
+fn validate_plan_spec(spec: &FrameSpec, min_size: (u32, u32)) -> MetricResult<(u64, u64, u64)> {
+    let (w, h) = spec.size();
+    if w == 0 || h == 0 {
+        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+    }
+    if spec.orientation() != Orientation::Identity {
+        return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+    }
+    if w < min_size.0 || h < min_size.1 {
+        return fail(MetricError::new(ErrorKind::TooSmall).with_metric(FAMILY));
+    }
+    if w > MAX_PLANNED_DIM || h > MAX_PLANNED_DIM {
+        return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+    }
+    let pixels = spec.pixels().ok_or_else(|| {
+        zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+    })?;
+    let supported = match spec.layout() {
+        FrameLayoutSpec::Packed(fmt) => {
+            (fmt.layout() == SampleLayout::RGB8 && *fmt.color() == ColorSpace::SRGB)
+                || (fmt.layout() == SampleLayout::RGBF32 && *fmt.color() == ColorSpace::LINEAR_SRGB)
+        }
+        FrameLayoutSpec::Planar(_) => spec.is_linear_srgb_f32_planar(),
+        _ => false,
+    };
+    if !supported {
+        return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+    }
+    Ok((u64::from(w), u64::from(h), pixels))
+}
+
+fn unpack_scratch_bytes(spec: &FrameSpec, pixels: u64) -> u64 {
+    if spec.is_linear_srgb_f32_planar() && spec.storage() != StorageKind::Banded {
+        0
+    } else {
+        pixels.saturating_mul(12)
+    }
+}
+
+fn owned_output_bytes(pixels: u64, want_map: bool, delivery: OutputDelivery) -> u64 {
+    if want_map && delivery == OutputDelivery::Owned {
+        pixels.saturating_mul(4)
+    } else {
+        0
+    }
+}
+
+fn query_concurrency(query: &ResourceQuery<'_>) -> u32 {
+    query.concurrency().get().min(u32::MAX as usize) as u32
+}
+
+fn validate_spatial_plan_maps(query: &ResourceQuery<'_>) -> MetricResult<bool> {
+    if cfg!(feature = "parallel") && query.max_threads().is_some() {
+        return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY));
+    }
+    match query.map_request() {
+        MapRequest::None => Ok(false),
+        MapRequest::Native | MapRequest::Named(MAP_KEY) => Ok(true),
+        MapRequest::Named("") => {
+            fail(MetricError::new(ErrorKind::InvalidConfig).with_metric(FAMILY))
+        }
+        MapRequest::Named(_) => fail(MetricError::new(ErrorKind::NoMap).with_metric(FAMILY)),
+        _ => fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY)),
+    }
+}
+
+fn validate_score_only_plan_maps(query: &ResourceQuery<'_>) -> MetricResult<()> {
+    match query.map_request() {
+        MapRequest::None => Ok(()),
+        MapRequest::Named("") => {
+            fail(MetricError::new(ErrorKind::InvalidConfig).with_metric(FAMILY))
+        }
+        MapRequest::Native | MapRequest::Named(_) => {
+            fail(MetricError::new(ErrorKind::NoMap).with_metric(FAMILY))
+        }
+        _ => fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY)),
+    }
+}
+
+fn spatial_retained_bytes(w: u64, h: u64) -> Option<u64> {
+    let px = w.checked_mul(h)?;
+    let pyr = pyramid_pixels(w, h)?;
+    // NativeCvvdp::with_geometry retains ref_a/rg/vy (12 B/px) + preallocated
+    // dist_a/rg/vy (12 B/px) + weber_ref & weber_cache_ref (64 B/pyr-px).
+    px.checked_mul(24)?.checked_add(pyr.checked_mul(64)?)
+}
+
+fn spatial_prepare_peak_bytes(w: u64, h: u64, ref_unpack: u64) -> Option<u64> {
+    let retained = spatial_retained_bytes(w, h)?;
+    let pyr = pyramid_pixels(w, h)?;
+    // Reference pyramid decomposition temporarily adds ~24 B/pyr-px alongside retained buffers.
+    retained
+        .checked_add(pyr.checked_mul(24)?)?
+        .checked_add(ref_unpack)
+}
+
+fn spatial_eval_scratch_bytes(w: u64, h: u64, want_map: bool) -> Option<u64> {
+    let px = w.checked_mul(h)?;
+    let pyr = pyramid_pixels(w, h)?;
+    // Candidate pyramid + band workspaces (~53 B/pyr-px on top of preallocated Scratch).
+    let mut bytes = pyr.checked_mul(53)?;
+    if want_map {
+        // diffmap_accum pyramid (~6 B/pyr-px) + upsample scratch & diffmap_out (8 B/px)
+        bytes = bytes.checked_add(pyr.checked_mul(6)?.checked_add(px.checked_mul(8)?)?)?;
+    }
+    Some(bytes)
+}
+
+fn spatial_threading() -> ThreadingInformation {
+    if cfg!(feature = "parallel") {
+        ThreadingInformation::parallel(8)
+    } else {
+        ThreadingInformation::SERIAL
+    }
+}
+
+fn incremental_ref_bytes(w: u64, h: u64) -> Option<(u64, u64)> {
+    let pyr = pyramid_pixels(w, h)?;
+    // IncrementalRef retains sens[3] + r_p[3] per band (24 B/pyr-px).
+    let retained = pyr.checked_mul(24)?;
+    // Preparation temporarily holds the Gaussian pyramid (12 B/pyr-px) alongside retained buffers.
+    let prep_peak = retained.checked_add(pyr.checked_mul(12)?)?;
+    Some((retained, prep_peak))
+}
+
+fn incremental_eval_scratch_bytes(w: u64, h: u64) -> Option<u64> {
+    let px = w.checked_mul(h)?;
+    let pyr = pyramid_pixels(w, h)?;
+    // FrameWorkspace: gauss[3] (12 B/pyr-px) + band workspace planes (~24 B/px).
+    pyr.checked_mul(12)?.checked_add(px.checked_mul(24)?)
+}
+
+fn incremental_patch_session_bytes(w: u64, h: u64) -> Option<(u64, u64)> {
+    let px = w.checked_mul(h)?;
+    let pyr = pyramid_pixels(w, h)?;
+    // IncrementalState retains gauss[3] + masks[3] (24 B/pyr-px) + tile/row sums (~4 B/px).
+    let retained = pyr.checked_mul(24)?.checked_add(px.checked_mul(4)?)?;
+    let prep_peak = retained.checked_add(px.checked_mul(24)?)?;
+    Some((retained, prep_peak))
 }
 
 fn spatial_options(opts: EvalOpts<'_>) -> MetricResult<()> {
@@ -401,6 +569,46 @@ impl Metric for CvvdpSpatial {
         Some((8, 8))
     }
 
+    fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let (w, h, pixels) = validate_plan_spec(query.reference(), (8, 8))?;
+        let cand = query.effective_candidate();
+        let (cw, ch, _) = validate_plan_spec(cand, (8, 8))?;
+        if (cw, ch) != (w, h) {
+            return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+        }
+        if query.max_pixels().is_some_and(|cap| pixels > cap) {
+            return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+        }
+        let want_map = validate_spatial_plan_maps(query)?;
+        let retained = spatial_retained_bytes(w, h).ok_or_else(|| {
+            zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+        })?;
+        let prep_peak =
+            spatial_prepare_peak_bytes(w, h, unpack_scratch_bytes(query.reference(), pixels))
+                .ok_or_else(|| {
+                    zenpsy_api::whereat::at(
+                        MetricError::new(ErrorKind::Resource).with_metric(FAMILY),
+                    )
+                })?;
+        let eval_base = spatial_eval_scratch_bytes(w, h, want_map).ok_or_else(|| {
+            zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+        })?;
+        let eval_total = retained
+            .saturating_add(eval_base)
+            .saturating_add(unpack_scratch_bytes(cand, pixels));
+        let working = prep_peak.max(eval_total);
+        let out_bytes = owned_output_bytes(pixels, want_map, query.delivery());
+        let wall = pixels.div_ceil(15_000).max(1);
+        Ok(ResourcePlan::cpu(OperationKind::Evaluate)
+            .with_bound_scope(BoundScope::MetricOwned)
+            .with_eval_scratch(MemoryFootprint::host_only(conservative_amount(working)))
+            .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
+            .with_wall_ms(wall)
+            .with_cpu_ms(wall)
+            .with_threading(spatial_threading())
+            .with_concurrency(query_concurrency(query)))
+    }
+
     fn evaluate(
         &mut self,
         reference: &FrameView<'_>,
@@ -416,12 +624,39 @@ impl PrepareReference for CvvdpSpatial {
     type Prepared = PreparedCvvdpSpatial;
 
     fn reference_memory(&self, width: u32, height: u32) -> Option<ReferenceMemory> {
-        let px = u64::from(width).checked_mul(u64::from(height))?;
-        // Canonical CPU scorer retains full-res DKL + Weber pyramid (~96 B/px persistent, ~160 B/px scratch).
-        Some(ReferenceMemory::new(
-            px.saturating_mul(96),
-            Some(px.saturating_mul(160)),
-        ))
+        let (w, h) = (u64::from(width), u64::from(height));
+        if w < 8 || h < 8 {
+            return None;
+        }
+        let retained = spatial_retained_bytes(w, h)?;
+        let scratch = spatial_eval_scratch_bytes(w, h, false)?;
+        Some(ReferenceMemory::new(retained, Some(scratch)))
+    }
+
+    fn plan_prepare(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let (w, h, pixels) = validate_plan_spec(query.reference(), (8, 8))?;
+        if query.max_pixels().is_some_and(|cap| pixels > cap) {
+            return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+        }
+        let _ = validate_spatial_plan_maps(query)?;
+        let retained = spatial_retained_bytes(w, h).ok_or_else(|| {
+            zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+        })?;
+        let prep_peak =
+            spatial_prepare_peak_bytes(w, h, unpack_scratch_bytes(query.reference(), pixels))
+                .ok_or_else(|| {
+                    zenpsy_api::whereat::at(
+                        MetricError::new(ErrorKind::Resource).with_metric(FAMILY),
+                    )
+                })?;
+        let wall = pixels.div_ceil(30_000).max(1);
+        Ok(ResourcePlan::cpu(OperationKind::PrepareReference)
+            .with_bound_scope(BoundScope::MetricOwned)
+            .with_prepare_peak(MemoryFootprint::host_only(conservative_amount(prep_peak)))
+            .with_retained(MemoryFootprint::host_only(conservative_amount(retained)))
+            .with_wall_ms(wall)
+            .with_cpu_ms(wall)
+            .with_threading(spatial_threading()))
     }
 
     fn warm_reference(
@@ -447,7 +682,11 @@ impl PrepareReference for CvvdpSpatial {
             opts.checkpoint()?;
             Ok(scorer)
         })?;
-        Ok(PreparedCvvdpSpatial { scorer, scratch })
+        Ok(PreparedCvvdpSpatial {
+            scorer,
+            size: (w, h),
+            scratch: [Vec::new(), Vec::new(), Vec::new()],
+        })
     }
 }
 
@@ -461,6 +700,33 @@ impl WarmReference for PreparedCvvdpSpatial {
     fn release_scratch(&mut self) {
         self.scratch = [Vec::new(), Vec::new(), Vec::new()];
         self.scorer.release_candidate_scratch();
+    }
+
+    fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let cand = query.effective_candidate();
+        let (cw, ch, pixels) = validate_plan_spec(cand, (8, 8))?;
+        let (w, h) = (u64::from(self.size.0), u64::from(self.size.1));
+        if (cw, ch) != (w, h) {
+            return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+        }
+        if query.max_pixels().is_some_and(|cap| pixels > cap) {
+            return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+        }
+        let want_map = validate_spatial_plan_maps(query)?;
+        let eval_base = spatial_eval_scratch_bytes(w, h, want_map).ok_or_else(|| {
+            zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+        })?;
+        let scratch = eval_base.saturating_add(unpack_scratch_bytes(cand, pixels));
+        let out_bytes = owned_output_bytes(pixels, want_map, query.delivery());
+        let wall = pixels.div_ceil(22_000).max(1);
+        Ok(ResourcePlan::cpu(OperationKind::WarmEvaluate)
+            .with_bound_scope(BoundScope::MetricOwned)
+            .with_eval_scratch(MemoryFootprint::host_only(conservative_amount(scratch)))
+            .with_output(MemoryFootprint::host_only(MemoryAmount::exact(out_bytes)))
+            .with_wall_ms(wall)
+            .with_cpu_ms(wall)
+            .with_threading(spatial_threading())
+            .with_concurrency(query_concurrency(query)))
     }
 
     fn evaluate(
@@ -551,6 +817,40 @@ impl Metric for Cvvdp {
         Some((8, 8))
     }
 
+    fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let (w, h, pixels) = validate_plan_spec(query.reference(), (8, 8))?;
+        let cand = query.effective_candidate();
+        let (cw, ch, _) = validate_plan_spec(cand, (8, 8))?;
+        if (cw, ch) != (w, h) {
+            return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+        }
+        if query.max_pixels().is_some_and(|cap| pixels > cap) {
+            return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+        }
+        validate_score_only_plan_maps(query)?;
+        let (retained, prep_peak_base) = incremental_ref_bytes(w, h).ok_or_else(|| {
+            zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+        })?;
+        let eval_base = incremental_eval_scratch_bytes(w, h).ok_or_else(|| {
+            zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+        })?;
+        let prep_peak =
+            prep_peak_base.saturating_add(unpack_scratch_bytes(query.reference(), pixels));
+        let eval_total = retained
+            .saturating_add(eval_base)
+            .saturating_add(unpack_scratch_bytes(cand, pixels));
+        let working = prep_peak.max(eval_total);
+        let wall = pixels.div_ceil(18_000).max(1);
+        Ok(ResourcePlan::cpu(OperationKind::Evaluate)
+            .with_bound_scope(BoundScope::MetricOwned)
+            .with_eval_scratch(MemoryFootprint::host_only(conservative_amount(working)))
+            .with_output(MemoryFootprint::zero())
+            .with_wall_ms(wall)
+            .with_cpu_ms(wall)
+            .with_threading(ThreadingInformation::SERIAL)
+            .with_concurrency(query_concurrency(query)))
+    }
+
     fn evaluate(
         &mut self,
         reference: &FrameView<'_>,
@@ -567,12 +867,34 @@ impl PrepareReference for Cvvdp {
     type Prepared = PreparedCvvdp;
 
     fn reference_memory(&self, width: u32, height: u32) -> Option<ReferenceMemory> {
-        let px = u64::from(width).checked_mul(u64::from(height))?;
-        // Multi-scale DKL + Laplacian + CSF pyramid (~80 B/px persistent, ~48 B/px workspace).
-        Some(ReferenceMemory::new(
-            px.saturating_mul(80),
-            Some(px.saturating_mul(48)),
-        ))
+        let (w, h) = (u64::from(width), u64::from(height));
+        if w < 8 || h < 8 {
+            return None;
+        }
+        let (retained, _) = incremental_ref_bytes(w, h)?;
+        let scratch = incremental_eval_scratch_bytes(w, h)?;
+        Some(ReferenceMemory::new(retained, Some(scratch)))
+    }
+
+    fn plan_prepare(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let (w, h, pixels) = validate_plan_spec(query.reference(), (8, 8))?;
+        if query.max_pixels().is_some_and(|cap| pixels > cap) {
+            return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+        }
+        validate_score_only_plan_maps(query)?;
+        let (retained, prep_peak_base) = incremental_ref_bytes(w, h).ok_or_else(|| {
+            zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+        })?;
+        let prep_peak =
+            prep_peak_base.saturating_add(unpack_scratch_bytes(query.reference(), pixels));
+        let wall = pixels.div_ceil(35_000).max(1);
+        Ok(ResourcePlan::cpu(OperationKind::PrepareReference)
+            .with_bound_scope(BoundScope::MetricOwned)
+            .with_prepare_peak(MemoryFootprint::host_only(conservative_amount(prep_peak)))
+            .with_retained(MemoryFootprint::host_only(conservative_amount(retained)))
+            .with_wall_ms(wall)
+            .with_cpu_ms(wall)
+            .with_threading(ThreadingInformation::SERIAL))
     }
 
     fn warm_reference(
@@ -608,6 +930,35 @@ impl WarmReference for PreparedCvvdp {
         for v in &mut self.scratch {
             *v = Vec::new();
         }
+    }
+
+    fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let cand = query.effective_candidate();
+        let (cw, ch, pixels) = validate_plan_spec(cand, (8, 8))?;
+        let (w, h) = (
+            self.reference.width() as u64,
+            self.reference.height() as u64,
+        );
+        if (cw, ch) != (w, h) {
+            return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+        }
+        if query.max_pixels().is_some_and(|cap| pixels > cap) {
+            return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+        }
+        validate_score_only_plan_maps(query)?;
+        let eval_base = incremental_eval_scratch_bytes(w, h).ok_or_else(|| {
+            zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+        })?;
+        let scratch = eval_base.saturating_add(unpack_scratch_bytes(cand, pixels));
+        let wall = pixels.div_ceil(28_000).max(1);
+        Ok(ResourcePlan::cpu(OperationKind::WarmEvaluate)
+            .with_bound_scope(BoundScope::MetricOwned)
+            .with_eval_scratch(MemoryFootprint::host_only(conservative_amount(scratch)))
+            .with_output(MemoryFootprint::zero())
+            .with_wall_ms(wall)
+            .with_cpu_ms(wall)
+            .with_threading(ThreadingInformation::SERIAL)
+            .with_concurrency(query_concurrency(query)))
     }
 
     fn evaluate(
@@ -651,8 +1002,40 @@ impl PreparePatchSession for PreparedCvvdp {
     type Session<'a> = CvvdpPatchSession<'a>;
 
     fn patch_session_memory(&self) -> Option<ReferenceMemory> {
-        let persistent = self.reference.memory_bytes() as u64;
-        Some(ReferenceMemory::new(persistent, Some(512 * 1024)))
+        let (retained, _) = incremental_patch_session_bytes(
+            self.reference.width() as u64,
+            self.reference.height() as u64,
+        )?;
+        Some(ReferenceMemory::new(retained, Some(512 * 1024)))
+    }
+
+    fn plan_patch_session(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let baseline = query.effective_candidate();
+        let (bw, bh, pixels) = validate_plan_spec(baseline, (8, 8))?;
+        let (w, h) = (
+            self.reference.width() as u64,
+            self.reference.height() as u64,
+        );
+        if (bw, bh) != (w, h) {
+            return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+        }
+        if query.max_pixels().is_some_and(|cap| pixels > cap) {
+            return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+        }
+        validate_score_only_plan_maps(query)?;
+        let (retained, prep_peak_base) =
+            incremental_patch_session_bytes(w, h).ok_or_else(|| {
+                zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+            })?;
+        let prep_peak = prep_peak_base.saturating_add(unpack_scratch_bytes(baseline, pixels));
+        let wall = pixels.div_ceil(25_000).max(1);
+        Ok(ResourcePlan::cpu(OperationKind::PreparePatchSession)
+            .with_bound_scope(BoundScope::MetricOwned)
+            .with_prepare_peak(MemoryFootprint::host_only(conservative_amount(prep_peak)))
+            .with_retained(MemoryFootprint::host_only(conservative_amount(retained)))
+            .with_wall_ms(wall)
+            .with_cpu_ms(wall)
+            .with_threading(ThreadingInformation::SERIAL))
     }
 
     fn patch_halo_pixels(&self) -> Option<u32> {
@@ -695,6 +1078,45 @@ impl PatchSession for CvvdpPatchSession<'_> {
         for v in &mut self.patch_buf {
             *v = Vec::new();
         }
+    }
+
+    fn plan_patch(
+        &self,
+        region: PixelRect,
+        query: &ResourceQuery<'_>,
+    ) -> MetricResult<ResourcePlan> {
+        validate_score_only_plan_maps(query)?;
+        let (full_w, full_h) = (
+            self.reference.width() as u64,
+            self.reference.height() as u64,
+        );
+        let (pw, ph, pixels) = validate_plan_spec(query.reference(), (1, 1))?;
+        if region.width == 0
+            || region.height == 0
+            || u64::from(region.x).saturating_add(u64::from(region.width)) > full_w
+            || u64::from(region.y).saturating_add(u64::from(region.height)) > full_h
+            || (pw, ph) != (u64::from(region.width), u64::from(region.height))
+        {
+            return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+        }
+        if query.max_pixels().is_some_and(|cap| pixels > cap) {
+            return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+        }
+        // Pyramid patch halo is up to 64 px on each side.
+        let halo_w = pw.saturating_add(128).min(full_w);
+        let halo_h = ph.saturating_add(128).min(full_h);
+        let halo_px = halo_w.saturating_mul(halo_h);
+        let scratch = halo_px
+            .saturating_mul(48)
+            .saturating_add(unpack_scratch_bytes(query.reference(), pixels));
+        let wall = pixels.saturating_add(64 * 64).div_ceil(28_000).max(1);
+        Ok(ResourcePlan::cpu(OperationKind::PatchProbe { region })
+            .with_bound_scope(BoundScope::MetricOwned)
+            .with_eval_scratch(MemoryFootprint::host_only(conservative_amount(scratch)))
+            .with_output(MemoryFootprint::zero())
+            .with_wall_ms(wall)
+            .with_cpu_ms(wall)
+            .with_threading(ThreadingInformation::SERIAL))
     }
 
     fn with_current(

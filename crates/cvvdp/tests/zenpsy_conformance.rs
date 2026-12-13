@@ -10,7 +10,9 @@ use zenpsy_api::{
     PatchDecision, PatchSession, WarmReference, fail, prepare_reference,
 };
 use zenpsy_testkit::{
-    MetricProfile, assert_conformance, check_metric, check_prepared, check_prepared_erased,
+    MetricProfile, assert_conformance, check_erased_resource_plan, check_metric,
+    check_patch_resource_plan, check_prepared, check_prepared_erased, check_prepared_resource_plan,
+    check_resource_plan,
 };
 
 fn mk_frame(buf: &[Vec<f32>; 3], w: u32, h: u32) -> FrameView<'_> {
@@ -146,8 +148,25 @@ fn cvvdp_passes_zenpsy_testkit_and_patch_session_conformance() {
             &Erased::new(Cvvdp::new(preset)).enable_sync().enable_patch(),
             &profile,
         ));
+        assert_conformance(check_resource_plan(&m, &profile));
+        assert_conformance(check_prepared_resource_plan(&m, &profile));
+        assert_conformance(check_patch_resource_plan(&m, &profile));
+        assert_conformance(check_erased_resource_plan(Cvvdp::new(preset), &profile));
         check_patch_fixture(preset);
     }
+
+    // Spatial adapter (supports "diffmap"; refuses max_threads under feature = "parallel").
+    let spatial_profile = MetricProfile::new()
+        .with_min_size((8, 8))
+        .with_sample_size((64, 64))
+        .with_primary_map(Some(MAP_KEY))
+        .with_scalar_keys(&[SCORE_KEY])
+        .with_max_threads(Some(!cfg!(feature = "parallel")))
+        .with_deterministic(true);
+    let spatial = CvvdpSpatial::default();
+    assert_conformance(check_resource_plan(&spatial, &spatial_profile));
+    assert_conformance(check_prepared_resource_plan(&spatial, &spatial_profile));
+    assert_conformance(check_erased_resource_plan(spatial, &spatial_profile));
 }
 
 // The shared fixture's small sample changes can produce JOD 10 even for

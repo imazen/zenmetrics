@@ -3,7 +3,9 @@ use api::zenpixels::*;
 use how_far::{AsStopReason, Pulse, Report, Stop, StopReason};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use zenpsy_testkit::{
-    MetricProfile, assert_conformance, check_metric, check_prepared, check_regions, pulse,
+    MetricProfile, assert_conformance, check_erased_resource_plan, check_metric, check_prepared,
+    check_prepared_resource_plan, check_region_resource_plan, check_regions, check_resource_plan,
+    pulse,
 };
 fn packed(data: &[u8], w: usize, h: usize) -> FrameView<'_> {
     FrameView::Packed(PixelView::new(data, w as u32, h as u32, w * 3, &formats::RGB8_SRGB).unwrap())
@@ -198,9 +200,14 @@ fn profile() -> MetricProfile {
 #[test]
 fn shared_metric_preparation_and_region_contracts() {
     let mut metric = MargarineMetric::default();
-    assert_conformance(check_metric(&mut metric, &profile()));
-    assert_conformance(check_prepared(&mut metric, &profile()));
-    assert_conformance(check_regions(&metric, &profile()));
+    let p = profile();
+    assert_conformance(check_metric(&mut metric, &p));
+    assert_conformance(check_prepared(&mut metric, &p));
+    assert_conformance(check_regions(&metric, &p));
+    assert_conformance(check_resource_plan(&metric, &p));
+    assert_conformance(check_prepared_resource_plan(&metric, &p));
+    assert_conformance(check_region_resource_plan(&metric, &p));
+    assert_conformance(check_erased_resource_plan(metric, &p));
 }
 #[test]
 fn shared_pulse_contracts_require_real_progress_at_every_checkpoint() {
