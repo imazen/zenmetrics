@@ -151,7 +151,10 @@ fn cvvdp_passes_zenpsy_testkit_and_patch_session_conformance() {
         assert_conformance(check_resource_plan(&m, &profile));
         assert_conformance(check_prepared_resource_plan(&m, &profile));
         assert_conformance(check_patch_resource_plan(&m, &profile));
-        assert_conformance(check_erased_resource_plan(Cvvdp::new(preset), &profile));
+        assert_conformance(check_erased_resource_plan(
+            &Erased::new(Cvvdp::new(preset)),
+            &profile,
+        ));
         check_patch_fixture(preset);
     }
 
@@ -166,7 +169,10 @@ fn cvvdp_passes_zenpsy_testkit_and_patch_session_conformance() {
     let spatial = CvvdpSpatial::default();
     assert_conformance(check_resource_plan(&spatial, &spatial_profile));
     assert_conformance(check_prepared_resource_plan(&spatial, &spatial_profile));
-    assert_conformance(check_erased_resource_plan(spatial, &spatial_profile));
+    assert_conformance(check_erased_resource_plan(
+        &Erased::new(spatial),
+        &spatial_profile,
+    ));
 }
 
 // The shared fixture's small sample changes can produce JOD 10 even for

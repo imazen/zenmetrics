@@ -207,7 +207,10 @@ fn shared_metric_preparation_and_region_contracts() {
     assert_conformance(check_resource_plan(&metric, &p));
     assert_conformance(check_prepared_resource_plan(&metric, &p));
     assert_conformance(check_region_resource_plan(&metric, &p));
-    assert_conformance(check_erased_resource_plan(metric, &p));
+    assert_conformance(check_erased_resource_plan(
+        &zenpsy_api::Erased::new(metric),
+        &p,
+    ));
 }
 #[test]
 fn shared_pulse_contracts_require_real_progress_at_every_checkpoint() {
