@@ -8,13 +8,32 @@ use zenpsy_api::{self as api, helpers, *};
 
 const FAMILY: &str = "margarine";
 static SPECS: [ScoreSpec; 5] = [
-    ScoreSpec::new("max", Direction::Lower).with_perfect(0.0),
-    ScoreSpec::new("p1", Direction::Lower).with_perfect(0.0),
-    ScoreSpec::new("p2", Direction::Lower).with_perfect(0.0),
-    ScoreSpec::new("p3", Direction::Lower).with_perfect(0.0),
-    ScoreSpec::new("p6", Direction::Lower).with_perfect(0.0),
+    ScoreSpec::new("max", Direction::Lower)
+        .with_perfect(0.0)
+        .with_scale(ScoreScale::PerceptualDistance)
+        .with_spatial_pooling(SpatialPooling::Max),
+    ScoreSpec::new("p1", Direction::Lower)
+        .with_perfect(0.0)
+        .with_scale(ScoreScale::PerceptualDistance)
+        .with_spatial_pooling(SpatialPooling::Mean),
+    ScoreSpec::new("p2", Direction::Lower)
+        .with_perfect(0.0)
+        .with_scale(ScoreScale::PerceptualDistance)
+        .with_spatial_pooling(SpatialPooling::Lp(2)),
+    ScoreSpec::new("p3", Direction::Lower)
+        .with_perfect(0.0)
+        .with_scale(ScoreScale::PerceptualDistance)
+        .with_spatial_pooling(SpatialPooling::Lp(3)),
+    ScoreSpec::new("p6", Direction::Lower)
+        .with_perfect(0.0)
+        .with_scale(ScoreScale::PerceptualDistance)
+        .with_spatial_pooling(SpatialPooling::Lp(6)),
 ];
-static MAP_SPECS: [ScoreSpec; 1] = [ScoreSpec::new("diffmap", Direction::Lower).with_perfect(0.0)];
+static MAP_SPECS: [ScoreSpec; 1] = [ScoreSpec::new("diffmap", Direction::Lower)
+    .with_perfect(0.0)
+    .with_scale(ScoreScale::PerceptualDistance)
+    .with_map_normalization(MapNormalization::Density)
+    .with_spatial_pooling(SpatialPooling::Max)];
 fn native(e: RdoError) -> whereat::At<MetricError> {
     let kind = match e {
         RdoError::Resource(_) => ErrorKind::Resource,
@@ -195,8 +214,9 @@ fn unpack_bytes(spec: &FrameSpec, w: u64, h: u64) -> (u64, u64) {
 #[inline]
 const fn owned_assessment_score_bytes() -> u64 {
     // values: Vec<f64> (5 * 8) coexists briefly with Assessment::scores: Vec<(ScoreSpec, f64)>
-    (SPECS.len() as u64)
-        .saturating_mul((core::mem::size_of::<f64>() + core::mem::size_of::<(ScoreSpec, f64)>()) as u64)
+    (SPECS.len() as u64).saturating_mul(
+        (core::mem::size_of::<f64>() + core::mem::size_of::<(ScoreSpec, f64)>()) as u64,
+    )
 }
 
 #[inline]
@@ -229,8 +249,7 @@ fn check_threads(query: &ResourceQuery<'_>) -> MetricResult<(bool, bool, u16)> {
         if query.max_threads().is_some() {
             return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY));
         }
-        let avail = std::thread::available_parallelism()
-            .map_or(1, core::num::NonZeroUsize::get);
+        let avail = std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get);
         Ok((avail > 1, true, 2))
     } else {
         Ok((false, false, 1))
@@ -256,15 +275,13 @@ fn plan_margarine(
     match op {
         OperationKind::Evaluate => {
             validate_standard_rgb_spec(query.reference(), MIN_DIM).map_err(tag_family)?;
-            validate_standard_rgb_spec(query.effective_candidate(), MIN_DIM)
-                .map_err(tag_family)?;
+            validate_standard_rgb_spec(query.effective_candidate(), MIN_DIM).map_err(tag_family)?;
         }
         OperationKind::PrepareReference => {
             validate_standard_rgb_spec(query.reference(), MIN_DIM).map_err(tag_family)?;
         }
         OperationKind::WarmEvaluate | OperationKind::WarmRegionEvaluate { .. } => {
-            validate_standard_rgb_spec(query.effective_candidate(), MIN_DIM)
-                .map_err(tag_family)?;
+            validate_standard_rgb_spec(query.effective_candidate(), MIN_DIM).map_err(tag_family)?;
         }
         OperationKind::PrepareRegion { .. } => {}
         _ => return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY)),
@@ -518,6 +535,12 @@ impl PrepareReference for MargarineMetric {
 }
 impl WarmReference for PreparedMargarine {
     type Output = helpers::Assessment;
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SPECS
+    }
+    fn map_specs(&self) -> &[ScoreSpec] {
+        &MAP_SPECS
+    }
     fn is_deterministic(&self) -> bool {
         true
     }
@@ -573,11 +596,7 @@ impl PrepareRegion for PreparedMargarine {
             None,
         ))
     }
-    fn plan_region(
-        &self,
-        p: PixelRect,
-        query: &ResourceQuery<'_>,
-    ) -> MetricResult<ResourcePlan> {
+    fn plan_region(&self, p: PixelRect, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
         let (pw, ph) = self.reference.size();
         let plan = plan_margarine(
             self.config,
@@ -611,6 +630,12 @@ impl PrepareRegion for PreparedMargarine {
 }
 impl WarmReference for MargarineRegion<'_> {
     type Output = helpers::Assessment;
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SPECS
+    }
+    fn map_specs(&self) -> &[ScoreSpec] {
+        &MAP_SPECS
+    }
     fn is_deterministic(&self) -> bool {
         true
     }

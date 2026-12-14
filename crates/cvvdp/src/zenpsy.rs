@@ -17,10 +17,11 @@ use zenpsy_api::helpers::{self, Assessment, MapData, RgbInput};
 use zenpsy_api::zenpixels::PixelRect;
 use zenpsy_api::{
     Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameSpec, FrameView, MapGrid,
-    MapRequest, MapView, MemoryAmount, MemoryFootprint, Metric, MetricError, MetricId,
-    MetricResult, OperationKind, OutputDelivery, PatchDecision, PatchSession, PreparePatchSession,
-    PrepareReference, ReferenceMemory, ResourcePlan, ResourceQuery, ResultMetricExt, Score,
-    ScoreSpec, StorageKind, WarmReference, fail, validate_standard_rgb_spec,
+    MapNormalization, MapRequest, MapView, MemoryAmount, MemoryFootprint, Metric, MetricError,
+    MetricId, MetricResult, OperationKind, OutputDelivery, PatchDecision, PatchSession,
+    PreparePatchSession, PrepareReference, ReferenceMemory, ResourcePlan, ResourceQuery,
+    ResultMetricExt, Score, ScoreScale, ScoreSpec, SpatialPooling, StorageKind, WarmReference,
+    fail, validate_standard_rgb_spec,
 };
 
 const FAMILY: &str = "cvvdp";
@@ -30,17 +31,29 @@ pub const SCORE_KEY: &str = "cvvdp";
 pub const DISTORTION_KEY: &str = "cvvdp.distortion";
 
 static SCORE_SPECS: [ScoreSpec; 2] = [
-    ScoreSpec::new_with_unit(SCORE_KEY, Direction::Higher, "JOD").with_perfect(10.0),
-    ScoreSpec::new(DISTORTION_KEY, Direction::Lower).with_perfect(0.0),
+    ScoreSpec::new_with_unit(SCORE_KEY, Direction::Higher, "JOD")
+        .with_perfect(10.0)
+        .with_scale(ScoreScale::Psychophysical),
+    ScoreSpec::new(DISTORTION_KEY, Direction::Lower)
+        .with_perfect(0.0)
+        .with_scale(ScoreScale::LinearEnergy)
+        .with_spatial_pooling(SpatialPooling::Lp(2)),
 ];
 
 /// Native per-pixel ColorVideoVDP distortion map key.
 pub const MAP_KEY: &str = "diffmap";
 
 static SPATIAL_SCORES: [ScoreSpec; 1] =
-    [ScoreSpec::new_with_unit(SCORE_KEY, Direction::Higher, "JOD").with_perfect(10.0)];
-static SPATIAL_MAPS: [ScoreSpec; 1] =
-    [ScoreSpec::new_with_unit(MAP_KEY, Direction::Lower, "D_px").with_perfect(0.0)];
+    [
+        ScoreSpec::new_with_unit(SCORE_KEY, Direction::Higher, "JOD")
+            .with_perfect(10.0)
+            .with_scale(ScoreScale::Psychophysical),
+    ];
+static SPATIAL_MAPS: [ScoreSpec; 1] = [ScoreSpec::new_with_unit(MAP_KEY, Direction::Lower, "D_px")
+    .with_perfect(0.0)
+    .with_scale(ScoreScale::LinearEnergy)
+    .with_map_normalization(MapNormalization::Density)
+    .with_spatial_pooling(SpatialPooling::Lp(2))];
 
 fn classify(e: &Error) -> ErrorKind {
     match e {
@@ -894,6 +907,14 @@ impl PrepareReference for CvvdpSpatial {
 impl WarmReference for PreparedCvvdpSpatial {
     type Output = Assessment;
 
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SPATIAL_SCORES
+    }
+
+    fn map_specs(&self) -> &[ScoreSpec] {
+        &SPATIAL_MAPS
+    }
+
     fn is_deterministic(&self) -> bool {
         true
     }
@@ -1068,6 +1089,10 @@ impl PrepareReference for Cvvdp {
 
 impl WarmReference for PreparedCvvdp {
     type Output = Assessment;
+
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SCORE_SPECS
+    }
 
     fn is_deterministic(&self) -> bool {
         true
