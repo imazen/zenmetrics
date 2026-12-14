@@ -508,3 +508,97 @@ fn non_reporting_pulse_never_plans_and_keeps_both_stop_reasons() {
         );
     }
 }
+
+#[test]
+fn closed_form_resource_plans_exact_retained_regions_and_modes() {
+    let (w, h) = (128usize, 96usize);
+    let (_, pa) = crate::rdo::tests::fixture(w, h, 0);
+    let frame = planar(&pa, w, h, [w; 3]);
+    let spec = FrameSpec::from_frame(&frame);
+
+    for single_resolution in [false, true] {
+        let metric = MargarineMetric {
+            config: RdoConfig {
+                single_resolution,
+                ..RdoConfig::default()
+            },
+        };
+        let pplan = metric
+            .plan_prepare(&ResourceQuery::new(spec.clone()))
+            .unwrap();
+        if cfg!(feature = "rayon") {
+            assert!(pplan.context_init().host().estimate_bytes().unwrap() > 0);
+        } else {
+            assert_eq!(pplan.context_init(), MemoryFootprint::ZERO);
+        }
+        let prep = metric.warm_reference(&frame, EvalOpts::new()).unwrap();
+        let expected_ret = (prep.reference.memory_bytes() - core::mem::size_of::<MargarineRef>()) as u64;
+        assert_eq!(pplan.retained().host(), MemoryAmount::Exact(expected_ret));
+        assert!(pplan.prepare_peak().host().estimate_bytes().unwrap() >= expected_ret);
+
+        let rplan = prep
+            .plan_region(
+                PixelRect::new(0, 0, 8, 8),
+                &ResourceQuery::new(spec.clone()),
+            )
+            .unwrap();
+        assert_eq!(rplan.retained().host(), MemoryAmount::ZERO);
+        assert_eq!(rplan.prepare_peak().host(), MemoryAmount::ZERO);
+
+        let own = prep
+            .plan_eval(
+                &ResourceQuery::new(spec.clone())
+                    .with_map("diffmap")
+                    .with_delivery(OutputDelivery::Owned),
+            )
+            .unwrap();
+        let expected_map_out =
+            (w * h * 4 + core::mem::size_of::<helpers::MapData>()) as u64;
+        assert_eq!(own.output().host(), MemoryAmount::Exact(expected_map_out));
+
+        let lend = prep
+            .plan_eval(
+                &ResourceQuery::new(spec.clone())
+                    .with_map("diffmap")
+                    .with_delivery(OutputDelivery::Lending),
+            )
+            .unwrap();
+        assert_eq!(lend.output().host(), MemoryAmount::ZERO);
+    }
+
+    // 8x8 region on a dual-scale parent inherits parent half-scale, so its
+    // WarmRegionEvaluate plan strictly exceeds an 8x8 region on a single-scale parent.
+    let dual_parent = MargarineMetric::default()
+        .warm_reference(&frame, EvalOpts::new())
+        .unwrap();
+    let single_parent = MargarineMetric {
+        config: RdoConfig {
+            single_resolution: true,
+            ..RdoConfig::default()
+        },
+    }
+    .warm_reference(&frame, EvalOpts::new())
+    .unwrap();
+    let reg_spec = spec.with_size(8, 8);
+    let dual_reg = dual_parent
+        .warm_region(PixelRect::new(0, 0, 8, 8), EvalOpts::new())
+        .unwrap();
+    let single_reg = single_parent
+        .warm_region(PixelRect::new(0, 0, 8, 8), EvalOpts::new())
+        .unwrap();
+    let dual_est = dual_reg
+        .plan_eval(&ResourceQuery::new(reg_spec.clone()))
+        .unwrap()
+        .eval_scratch()
+        .host()
+        .estimate_bytes()
+        .unwrap();
+    let single_est = single_reg
+        .plan_eval(&ResourceQuery::new(reg_spec))
+        .unwrap()
+        .eval_scratch()
+        .host()
+        .estimate_bytes()
+        .unwrap();
+    assert!(dual_est > single_est);
+}

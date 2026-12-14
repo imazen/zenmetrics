@@ -16,11 +16,11 @@ use alloc::vec::Vec;
 use zenpsy_api::helpers::{self, Assessment, MapData, RgbInput};
 use zenpsy_api::zenpixels::PixelRect;
 use zenpsy_api::{
-    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameView, MapGrid, MapRequest,
-    MapView, MemoryAmount, MemoryFootprint, MemoryFormula, Metric, MetricCostProfile, MetricError,
-    MetricId, MetricResult, OperationKind, PatchDecision, PatchSession, PreparePatchSession,
-    PrepareReference, ReferenceMemory, ResourcePlan, ResourceQuery, ResultMetricExt, ScaleLayout,
-    Score, ScoreSpec, WarmReference, fail,
+    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameSpec, FrameView, MapGrid,
+    MapRequest, MapView, MemoryAmount, MemoryFootprint, Metric, MetricError, MetricId,
+    MetricResult, OperationKind, OutputDelivery, PatchDecision, PatchSession, PreparePatchSession,
+    PrepareReference, ReferenceMemory, ResourcePlan, ResourceQuery, ResultMetricExt, Score,
+    ScoreSpec, StorageKind, WarmReference, fail, validate_standard_rgb_spec,
 };
 
 const FAMILY: &str = "cvvdp";
@@ -371,92 +371,416 @@ pub struct PreparedCvvdpSpatial {
     scratch: [Vec<f32>; 3],
 }
 
-// Calibrated externally via `zenpsy_testkit::calibration::calibrate_prepared_metric`.
-const SPATIAL_PROFILE: MetricCostProfile =
-    MetricCostProfile::new(ScaleLayout::new(16, 8, 0, 1), (8, 8))
-        .with_max_dim(65_536)
-        .with_threading(
-            if cfg!(feature = "parallel") { 8 } else { 1 },
-            !cfg!(feature = "parallel"),
-        )
-        .with_context_init(MemoryFootprint::host_only(MemoryAmount::bounded(
-            212_992, 385_024,
-        )))
-        .with_host_formulas(
-            MemoryFormula::ZERO
-                .with_fixed(2_771)
-                .with_linear(63, 38)
-                .with_all_scales_q8(27_073)
-                .with_bound(13, 65_536),
-            MemoryFormula::ZERO
-                .with_fixed(1_800)
-                .with_linear(33, 33)
-                .with_all_scales_q8(20_934)
-                .with_bound(13, 65_536),
-            MemoryFormula::ZERO
-                .with_fixed(1_765)
-                .with_linear(113, 0)
-                .with_all_scales_q8(13_385)
-                .with_bound(15, 65_536),
-        )
-        .with_layout_deltas(
-            MemoryFormula::ZERO.with_scale0_q8(3_072).with_bound(10, 0),
-            MemoryFormula::ZERO.with_scale0_q8(3_072).with_bound(10, 0),
-            MemoryFormula::ZERO.with_scale0_q8(3_072).with_bound(10, 0),
-        )
-        .with_map_deltas(
-            MemoryFormula::ZERO
-                .with_linear(41, 0)
-                .with_all_scales_q8(2_973)
-                .with_bound(14, 32_768),
-            MemoryFormula::ZERO,
-            1024,
-        )
-        .with_wall_ns_per_px(8, 20);
+const MIN_DIM: (u32, u32) = (8, 8);
+const MAX_DIM: u32 = 65_536;
+const PATCH_HALO_PX: u32 = 64;
 
-const INCREMENTAL_PROFILE: MetricCostProfile =
-    MetricCostProfile::new(ScaleLayout::new(16, 8, 0, 1), (8, 8))
-        .with_max_dim(65_536)
-        .with_host_formulas(
-            MemoryFormula::ZERO
-                .with_fixed(701)
-                .with_linear(34, 14)
-                .with_all_scales_q8(9_190)
-                .with_bound(13, 65_536),
-            MemoryFormula::ZERO
-                .with_fixed(472)
-                .with_linear(9, 8)
-                .with_all_scales_q8(6_129)
-                .with_bound(13, 65_536),
-            MemoryFormula::ZERO
-                .with_fixed(723)
-                .with_linear(48, 6)
-                .with_all_scales_q8(7_671)
-                .with_bound(13, 65_536),
-        )
-        .with_layout_deltas(
-            MemoryFormula::ZERO.with_scale0_q8(3_072).with_bound(10, 0),
-            MemoryFormula::ZERO.with_scale0_q8(3_072).with_bound(10, 0),
-            MemoryFormula::ZERO.with_scale0_q8(3_072).with_bound(10, 0),
-        )
-        .with_patch_formulas(
-            64,
-            MemoryFormula::ZERO
-                .with_fixed(18_623)
-                .with_linear(1_477, 0)
-                .with_all_scales_q8(3_241)
-                .with_bound(16, 65_536),
-            MemoryFormula::ZERO
-                .with_fixed(18_623)
-                .with_linear(1_477, 0)
-                .with_all_scales_q8(3_241)
-                .with_bound(16, 65_536),
-            MemoryFormula::ZERO
-                .with_fixed(4_523)
-                .with_scale0_q8(16)
-                .with_bound(12, 112_010),
-        )
-        .with_wall_ns_per_px(14, 17);
+#[inline]
+fn tag_family(e: zenpsy_api::whereat::At<MetricError>) -> zenpsy_api::whereat::At<MetricError> {
+    helpers::context(e, FAMILY)
+}
+
+#[inline]
+fn check_dims(w: u32, h: u32, query: &ResourceQuery<'_>, min: (u32, u32)) -> MetricResult<u64> {
+    if w == 0 || h == 0 {
+        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+    }
+    if w < min.0 || h < min.1 {
+        return fail(MetricError::new(ErrorKind::TooSmall).with_metric(FAMILY));
+    }
+    if w > MAX_DIM || h > MAX_DIM {
+        return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+    }
+    let px = u64::from(w).checked_mul(u64::from(h)).ok_or_else(|| {
+        zenpsy_api::whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY))
+    })?;
+    if query.max_pixels().is_some_and(|cap| px > cap) {
+        return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+    }
+    Ok(px)
+}
+
+#[inline]
+fn check_map_request(req: MapRequest<'_>, allowed: &[&str]) -> MetricResult<bool> {
+    match req {
+        MapRequest::None => Ok(false),
+        MapRequest::Named("") => {
+            fail(MetricError::new(ErrorKind::InvalidConfig).with_metric(FAMILY))
+        }
+        MapRequest::Native if !allowed.is_empty() => Ok(true),
+        MapRequest::Named(k) if allowed.contains(&k) => Ok(true),
+        _ => fail(MetricError::new(ErrorKind::NoMap).with_metric(FAMILY)),
+    }
+}
+
+/// Exact heap bytes allocated by `extract_into_scratch` for `spec` (`(w, h)`).
+#[inline]
+fn unpack_bytes(spec: &FrameSpec, w: usize, h: usize) -> u64 {
+    if spec.is_linear_srgb_f32_planar() && spec.storage() != StorageKind::Banded {
+        return 0;
+    }
+    let n =
+        crate::incremental::plan::vec_grow_once(w.saturating_mul(h), core::mem::size_of::<f32>())
+            as u64;
+    3u64.saturating_mul(n)
+        .saturating_mul(core::mem::size_of::<f32>() as u64)
+}
+
+/// Exact transient+retained heap bytes for `Assessment::new` scalar vector(s).
+#[inline]
+const fn owned_assessment_score_bytes(n_scores: usize) -> u64 {
+    // values: Vec<f64> (n_scores * 8) coexists briefly with Assessment::scores: Vec<(ScoreSpec, f64)>
+    (n_scores as u64).saturating_mul(
+        (core::mem::size_of::<f64>() + core::mem::size_of::<(ScoreSpec, f64)>()) as u64,
+    )
+}
+
+/// Exact owned map output bytes when `want_map && delivery == OutputDelivery::Owned`.
+#[inline]
+const fn owned_map_output_bytes(px: u64, want_map: bool, delivery: OutputDelivery) -> u64 {
+    if want_map && matches!(delivery, OutputDelivery::Owned) {
+        px.saturating_mul(core::mem::size_of::<f32>() as u64)
+            .saturating_add(core::mem::size_of::<MapData>() as u64)
+    } else {
+        0
+    }
+}
+
+#[inline]
+const fn wall_ms(px: u64, ns_per_px: u32) -> u64 {
+    let ms = (px as u128)
+        .saturating_mul(ns_per_px as u128)
+        .div_ceil(1_000_000);
+    if ms == 0 {
+        1
+    } else if ms > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        ms as u64
+    }
+}
+
+#[inline]
+fn spatial_threads(query: &ResourceQuery<'_>) -> MetricResult<(usize, usize)> {
+    if cfg!(feature = "parallel") {
+        if query.max_threads().is_some() {
+            return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY));
+        }
+        #[cfg(feature = "std")]
+        let avail = std::thread::available_parallelism()
+            .map_or(1, core::num::NonZeroUsize::get)
+            .clamp(1, 32);
+        #[cfg(not(feature = "std"))]
+        let avail = 8usize;
+        Ok((avail, avail.max(8)))
+    } else {
+        Ok((1, 1))
+    }
+}
+
+#[inline]
+const fn spatial_context_init() -> MemoryFootprint {
+    if cfg!(feature = "parallel") {
+        MemoryFootprint::host_only(MemoryAmount::bounded(212_992, 385_024))
+    } else {
+        MemoryFootprint::ZERO
+    }
+}
+
+fn plan_spatial(
+    ppd: f32,
+    op: OperationKind,
+    query: &ResourceQuery<'_>,
+    bound: Option<(u32, u32, usize)>,
+) -> MetricResult<ResourcePlan> {
+    match op {
+        OperationKind::Evaluate => {
+            validate_standard_rgb_spec(query.reference(), MIN_DIM).map_err(tag_family)?;
+            validate_standard_rgb_spec(query.effective_candidate(), MIN_DIM).map_err(tag_family)?;
+        }
+        OperationKind::PrepareReference => {
+            validate_standard_rgb_spec(query.reference(), MIN_DIM).map_err(tag_family)?;
+        }
+        OperationKind::WarmEvaluate => {
+            validate_standard_rgb_spec(query.effective_candidate(), MIN_DIM).map_err(tag_family)?;
+        }
+        _ => return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY)),
+    }
+
+    let want_map = check_map_request(query.map_request(), &[MAP_KEY])?;
+    let (est_t, bnd_t) = spatial_threads(query)?;
+    let max_scaling = if cfg!(feature = "parallel") {
+        bnd_t.min(u16::MAX as usize) as u16
+    } else {
+        1
+    };
+    let lanes = query.concurrency().get().min(u32::MAX as usize) as u32;
+    let ctx = spatial_context_init();
+    let score_owned = if matches!(query.delivery(), OutputDelivery::Owned) {
+        owned_assessment_score_bytes(SPATIAL_SCORES.len())
+    } else {
+        0
+    };
+
+    match op {
+        OperationKind::PrepareReference => {
+            let r = query.reference();
+            let px = check_dims(r.width(), r.height(), query, MIN_DIM)?;
+            let (w, h) = (r.width() as usize, r.height() as usize);
+            let n_levels = crate::incremental::plan::band_count(ppd, w, h);
+            let ret = crate::scratch::plan::spatial_retained_bytes(w, h, n_levels);
+            let (pe, pb) = crate::scratch::plan::spatial_prepare_peak_bytes(
+                w,
+                h,
+                n_levels,
+                unpack_bytes(r, w, h),
+                est_t,
+                bnd_t,
+            );
+            let prep_amt = MemoryAmount::bounded(pe.max(ret), pb.max(ret));
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(ctx)
+                .with_prepare_peak(MemoryFootprint::host_only(prep_amt))
+                .with_retained(MemoryFootprint::host_only(MemoryAmount::Exact(ret)))
+                .with_max_scaling_threads(max_scaling)
+                .with_wall_ms(wall_ms(px, 8)))
+        }
+        OperationKind::WarmEvaluate => {
+            let c = query.effective_candidate();
+            let px = check_dims(c.width(), c.height(), query, MIN_DIM)?;
+            let (w, h) = (c.width() as usize, c.height() as usize);
+            let n_levels = if let Some((bw, bh, nl)) = bound {
+                if (bw, bh) != c.size() {
+                    return fail(
+                        MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY),
+                    );
+                }
+                nl
+            } else {
+                crate::incremental::plan::band_count(ppd, w, h)
+            };
+            let (se, sb) = crate::scratch::plan::spatial_warm_eval_bytes(
+                w,
+                h,
+                n_levels,
+                unpack_bytes(c, w, h),
+                want_map,
+                score_owned,
+                est_t,
+                bnd_t,
+            );
+            let out_bytes = owned_map_output_bytes(px, want_map, query.delivery());
+            Ok(ResourcePlan::modeled(op)
+                .with_eval_scratch(MemoryFootprint::host_only(MemoryAmount::bounded(se, sb)))
+                .with_output(MemoryFootprint::host_only(MemoryAmount::Exact(out_bytes)))
+                .with_concurrency(lanes)
+                .with_max_scaling_threads(max_scaling)
+                .with_wall_ms(wall_ms(px, 20)))
+        }
+        OperationKind::Evaluate => {
+            let (r, c) = (query.reference(), query.effective_candidate());
+            let px = check_dims(r.width(), r.height(), query, MIN_DIM)?;
+            if r.size() != c.size() {
+                return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+            }
+            let (w, h) = (r.width() as usize, r.height() as usize);
+            let n_levels = crate::incremental::plan::band_count(ppd, w, h);
+            let ret = crate::scratch::plan::spatial_retained_bytes(w, h, n_levels);
+            let (pe, pb) = crate::scratch::plan::spatial_prepare_peak_bytes(
+                w,
+                h,
+                n_levels,
+                unpack_bytes(r, w, h),
+                est_t,
+                bnd_t,
+            );
+            let (se, sb) = crate::scratch::plan::spatial_warm_eval_bytes(
+                w,
+                h,
+                n_levels,
+                unpack_bytes(c, w, h),
+                want_map,
+                score_owned,
+                est_t,
+                bnd_t,
+            );
+            let cold_est = pe.max(ret.saturating_add(se));
+            let cold_bnd = pb.max(ret.saturating_add(sb));
+            let out_bytes = owned_map_output_bytes(px, want_map, query.delivery());
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(ctx)
+                .with_eval_scratch(MemoryFootprint::host_only(MemoryAmount::bounded(
+                    cold_est, cold_bnd,
+                )))
+                .with_output(MemoryFootprint::host_only(MemoryAmount::Exact(out_bytes)))
+                .with_concurrency(lanes)
+                .with_max_scaling_threads(max_scaling)
+                .with_wall_ms(wall_ms(px, 28)))
+        }
+        _ => unreachable!(),
+    }
+}
+
+fn plan_incremental(
+    ppd: f32,
+    op: OperationKind,
+    query: &ResourceQuery<'_>,
+    bound: Option<(u32, u32, usize)>,
+) -> MetricResult<ResourcePlan> {
+    match op {
+        OperationKind::Evaluate => {
+            validate_standard_rgb_spec(query.reference(), MIN_DIM).map_err(tag_family)?;
+            validate_standard_rgb_spec(query.effective_candidate(), MIN_DIM).map_err(tag_family)?;
+        }
+        OperationKind::PrepareReference => {
+            validate_standard_rgb_spec(query.reference(), MIN_DIM).map_err(tag_family)?;
+        }
+        OperationKind::WarmEvaluate | OperationKind::PreparePatchSession => {
+            validate_standard_rgb_spec(query.effective_candidate(), MIN_DIM).map_err(tag_family)?;
+        }
+        OperationKind::PatchProbe { .. } => {
+            validate_standard_rgb_spec(query.effective_candidate(), (1, 1)).map_err(tag_family)?;
+        }
+        _ => return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY)),
+    }
+
+    let _ = check_map_request(query.map_request(), &[])?;
+    let lanes = query.concurrency().get().min(u32::MAX as usize) as u32;
+    let score_owned = if matches!(query.delivery(), OutputDelivery::Owned) {
+        owned_assessment_score_bytes(SCORE_SPECS.len())
+    } else {
+        0
+    };
+
+    match op {
+        OperationKind::PrepareReference => {
+            let r = query.reference();
+            let px = check_dims(r.width(), r.height(), query, MIN_DIM)?;
+            let (w, h) = (r.width() as usize, r.height() as usize);
+            let n_levels = crate::incremental::plan::band_count(ppd, w, h);
+            let ret = crate::incremental::plan::ref_retained_bytes(w, h, n_levels);
+            let prep = crate::incremental::plan::ref_prepare_peak_bytes(
+                w,
+                h,
+                n_levels,
+                unpack_bytes(r, w, h),
+            )
+            .max(ret);
+            Ok(ResourcePlan::modeled(op)
+                .with_prepare_peak(MemoryFootprint::host_only(MemoryAmount::Exact(prep)))
+                .with_retained(MemoryFootprint::host_only(MemoryAmount::Exact(ret)))
+                .with_wall_ms(wall_ms(px, 14)))
+        }
+        OperationKind::WarmEvaluate => {
+            let c = query.effective_candidate();
+            let px = check_dims(c.width(), c.height(), query, MIN_DIM)?;
+            let (w, h) = (c.width() as usize, c.height() as usize);
+            let n_levels = if let Some((bw, bh, nl)) = bound {
+                if (bw, bh) != c.size() {
+                    return fail(
+                        MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY),
+                    );
+                }
+                nl
+            } else {
+                crate::incremental::plan::band_count(ppd, w, h)
+            };
+            let eval = crate::incremental::plan::warm_eval_bytes(
+                w,
+                h,
+                n_levels,
+                unpack_bytes(c, w, h),
+                score_owned,
+            );
+            Ok(ResourcePlan::modeled(op)
+                .with_eval_scratch(MemoryFootprint::host_only(MemoryAmount::Exact(eval)))
+                .with_concurrency(lanes)
+                .with_wall_ms(wall_ms(px, 17)))
+        }
+        OperationKind::Evaluate => {
+            let (r, c) = (query.reference(), query.effective_candidate());
+            let px = check_dims(r.width(), r.height(), query, MIN_DIM)?;
+            if r.size() != c.size() {
+                return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+            }
+            let (w, h) = (r.width() as usize, r.height() as usize);
+            let n_levels = crate::incremental::plan::band_count(ppd, w, h);
+            let ret = crate::incremental::plan::ref_retained_bytes(w, h, n_levels);
+            let prep = crate::incremental::plan::ref_prepare_peak_bytes(
+                w,
+                h,
+                n_levels,
+                unpack_bytes(r, w, h),
+            );
+            let eval = crate::incremental::plan::warm_eval_bytes(
+                w,
+                h,
+                n_levels,
+                unpack_bytes(c, w, h),
+                score_owned,
+            );
+            let cold = prep.max(ret.saturating_add(eval));
+            Ok(ResourcePlan::modeled(op)
+                .with_eval_scratch(MemoryFootprint::host_only(MemoryAmount::Exact(cold)))
+                .with_concurrency(lanes)
+                .with_wall_ms(wall_ms(px, 31)))
+        }
+        OperationKind::PreparePatchSession => {
+            let base = query.effective_candidate();
+            let px = check_dims(base.width(), base.height(), query, MIN_DIM)?;
+            let (w, h) = (base.width() as usize, base.height() as usize);
+            let n_levels = if let Some((bw, bh, nl)) = bound {
+                if (bw, bh) != base.size() {
+                    return fail(
+                        MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY),
+                    );
+                }
+                nl
+            } else {
+                crate::incremental::plan::band_count(ppd, w, h)
+            };
+            let ret = crate::incremental::plan::patch_session_retained_bytes(w, h, n_levels);
+            let prep = ret.saturating_add(unpack_bytes(base, w, h));
+            Ok(ResourcePlan::modeled(op)
+                .with_prepare_peak(MemoryFootprint::host_only(MemoryAmount::Exact(prep)))
+                .with_retained(MemoryFootprint::host_only(MemoryAmount::Exact(ret)))
+                .with_wall_ms(wall_ms(px, 14)))
+        }
+        OperationKind::PatchProbe { region } => {
+            let patch = query.effective_candidate();
+            let px = check_dims(region.width, region.height, query, (1, 1))?;
+            let (fw, fh, n_levels) = if let Some((bw, bh, nl)) = bound {
+                (bw, bh, nl)
+            } else {
+                let (w, h) = patch.size();
+                (
+                    w,
+                    h,
+                    crate::incremental::plan::band_count(ppd, w as usize, h as usize),
+                )
+            };
+            if region.x.checked_add(region.width).is_none_or(|e| e > fw)
+                || region.y.checked_add(region.height).is_none_or(|e| e > fh)
+                || patch.size() != (region.width, region.height)
+            {
+                return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+            }
+            let probe = crate::incremental::plan::patch_probe_bytes(
+                fw as usize,
+                fh as usize,
+                n_levels,
+                to_rect(region),
+                unpack_bytes(patch, region.width as usize, region.height as usize),
+                score_owned,
+            );
+            let halo_px = u64::from(PATCH_HALO_PX).saturating_mul(u64::from(PATCH_HALO_PX));
+            Ok(ResourcePlan::modeled(op)
+                .with_eval_scratch(MemoryFootprint::host_only(MemoryAmount::Exact(probe)))
+                .with_wall_ms(wall_ms(px.saturating_add(halo_px), 17)))
+        }
+        _ => unreachable!(),
+    }
+}
 
 fn spatial_options(opts: EvalOpts<'_>) -> MetricResult<()> {
     opts.checkpoint()?;
@@ -491,7 +815,12 @@ impl Metric for CvvdpSpatial {
     }
 
     fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
-        SPATIAL_PROFILE.plan_standard_rgb(OperationKind::Evaluate, query, &[MAP_KEY], None, FAMILY)
+        plan_spatial(
+            self.preset.geometry().pixels_per_degree(),
+            OperationKind::Evaluate,
+            query,
+            None,
+        )
     }
 
     fn evaluate(
@@ -509,16 +838,25 @@ impl PrepareReference for CvvdpSpatial {
     type Prepared = PreparedCvvdpSpatial;
 
     fn reference_memory(&self, width: u32, height: u32) -> Option<ReferenceMemory> {
-        SPATIAL_PROFILE.reference_memory(width, height)
+        if width < MIN_DIM.0 || height < MIN_DIM.1 || width > MAX_DIM || height > MAX_DIM {
+            return None;
+        }
+        let (w, h) = (width as usize, height as usize);
+        let n_levels =
+            crate::incremental::plan::band_count(self.preset.geometry().pixels_per_degree(), w, h);
+        let ret = crate::scratch::plan::spatial_retained_bytes(w, h, n_levels);
+        let t = if cfg!(feature = "parallel") { 8 } else { 1 };
+        let (scratch, _) =
+            crate::scratch::plan::spatial_warm_eval_bytes(w, h, n_levels, 0, false, 0, t, t);
+        Some(ReferenceMemory::new(ret, Some(scratch)))
     }
 
     fn plan_prepare(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
-        SPATIAL_PROFILE.plan_standard_rgb(
+        plan_spatial(
+            self.preset.geometry().pixels_per_degree(),
             OperationKind::PrepareReference,
             query,
-            &[MAP_KEY],
             None,
-            FAMILY,
         )
     }
 
@@ -566,12 +904,11 @@ impl WarmReference for PreparedCvvdpSpatial {
     }
 
     fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
-        SPATIAL_PROFILE.plan_standard_rgb(
+        plan_spatial(
+            0.0,
             OperationKind::WarmEvaluate,
             query,
-            &[MAP_KEY],
-            Some(self.size),
-            FAMILY,
+            Some((self.size.0, self.size.1, self.scorer.band_count())),
         )
     }
 
@@ -587,7 +924,7 @@ impl WarmReference for PreparedCvvdpSpatial {
             native(scorer.score_warm_linear_reference_strided(planes, want_map))
         })?;
         opts.checkpoint()?;
-        let mut maps = Vec::new();
+        let mut maps = Vec::with_capacity(usize::from(want_map));
         if want_map {
             let (w, h) = candidate.size();
             maps.push(MapData::new(
@@ -664,7 +1001,12 @@ impl Metric for Cvvdp {
     }
 
     fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
-        INCREMENTAL_PROFILE.plan_standard_rgb(OperationKind::Evaluate, query, &[], None, FAMILY)
+        plan_incremental(
+            self.preset.geometry().pixels_per_degree(),
+            OperationKind::Evaluate,
+            query,
+            None,
+        )
     }
 
     fn evaluate(
@@ -683,16 +1025,23 @@ impl PrepareReference for Cvvdp {
     type Prepared = PreparedCvvdp;
 
     fn reference_memory(&self, width: u32, height: u32) -> Option<ReferenceMemory> {
-        INCREMENTAL_PROFILE.reference_memory(width, height)
+        if width < MIN_DIM.0 || height < MIN_DIM.1 || width > MAX_DIM || height > MAX_DIM {
+            return None;
+        }
+        let (w, h) = (width as usize, height as usize);
+        let n_levels =
+            crate::incremental::plan::band_count(self.preset.geometry().pixels_per_degree(), w, h);
+        let ret = crate::incremental::plan::ref_retained_bytes(w, h, n_levels);
+        let scratch = crate::incremental::plan::warm_eval_bytes(w, h, n_levels, 0, 0);
+        Some(ReferenceMemory::new(ret, Some(scratch)))
     }
 
     fn plan_prepare(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
-        INCREMENTAL_PROFILE.plan_standard_rgb(
+        plan_incremental(
+            self.preset.geometry().pixels_per_degree(),
             OperationKind::PrepareReference,
             query,
-            &[],
             None,
-            FAMILY,
         )
     }
 
@@ -732,15 +1081,15 @@ impl WarmReference for PreparedCvvdp {
     }
 
     fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
-        INCREMENTAL_PROFILE.plan_standard_rgb(
+        plan_incremental(
+            0.0,
             OperationKind::WarmEvaluate,
             query,
-            &[],
             Some((
                 self.reference.width() as u32,
                 self.reference.height() as u32,
+                self.reference.band_count(),
             )),
-            FAMILY,
         )
     }
 
@@ -785,44 +1134,31 @@ impl PreparePatchSession for PreparedCvvdp {
     type Session<'a> = CvvdpPatchSession<'a>;
 
     fn patch_session_memory(&self) -> Option<ReferenceMemory> {
-        let (w, h) = (
-            self.reference.width() as u32,
-            self.reference.height() as u32,
-        );
-        let spec = zenpsy_api::FrameSpec::packed(
-            w,
-            h,
-            zenpsy_api::zenpixels::formats::RGBF32_LINEAR.clone(),
-        );
-        let p = INCREMENTAL_PROFILE
-            .plan(
-                OperationKind::PreparePatchSession,
-                &ResourceQuery::new(spec),
-                &[],
-                Some((w, h)),
-            )
-            .ok()?;
-        Some(ReferenceMemory::new(
-            p.retained().host().estimate_bytes()?,
-            Some(512 * 1024),
-        ))
+        let (w, h) = (self.reference.width(), self.reference.height());
+        let n_levels = self.reference.band_count();
+        let ret = crate::incremental::plan::patch_session_retained_bytes(w, h, n_levels);
+        // Representative 64x64 probe scratch on a fresh checkpoint.
+        let sample_rect = Rect::new(0, 0, w.min(64), h.min(64));
+        let scratch =
+            crate::incremental::plan::patch_probe_bytes(w, h, n_levels, sample_rect, 0, 0);
+        Some(ReferenceMemory::new(ret, Some(scratch)))
     }
 
     fn plan_patch_session(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
-        INCREMENTAL_PROFILE.plan_standard_rgb(
+        plan_incremental(
+            0.0,
             OperationKind::PreparePatchSession,
             query,
-            &[],
             Some((
                 self.reference.width() as u32,
                 self.reference.height() as u32,
+                self.reference.band_count(),
             )),
-            FAMILY,
         )
     }
 
     fn patch_halo_pixels(&self) -> Option<u32> {
-        Some(64)
+        Some(PATCH_HALO_PX)
     }
 
     fn warm_patch_session<'a>(
@@ -868,15 +1204,15 @@ impl PatchSession for CvvdpPatchSession<'_> {
         region: PixelRect,
         query: &ResourceQuery<'_>,
     ) -> MetricResult<ResourcePlan> {
-        INCREMENTAL_PROFILE.plan_standard_rgb(
+        plan_incremental(
+            0.0,
             OperationKind::PatchProbe { region },
             query,
-            &[],
             Some((
                 self.reference.width() as u32,
                 self.reference.height() as u32,
+                self.reference.band_count(),
             )),
-            FAMILY,
         )
     }
 

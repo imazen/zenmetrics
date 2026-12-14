@@ -381,6 +381,210 @@ fn local_halo() -> usize {
     4.max(blur::support(MASK_RADIUS) + 3)
 }
 
+#[cfg(feature = "zenpsy")]
+pub(crate) const fn kernel_len(sigma: f32) -> usize {
+    let diff = (2.25 * sigma.abs()).max(1.0) as i32;
+    (2 * diff + 1) as usize
+}
+
+/// Exact steady-state heap bytes retained by a [`Graph`] after pulling rows
+/// across height `h` at scale width `w` (zero heap allocations).
+#[cfg(feature = "zenpsy")]
+pub(crate) fn plan_graph_bytes(w: usize, h: usize) -> u64 {
+    use core::mem::size_of;
+
+    #[derive(Clone, Copy)]
+    struct NodePlan {
+        w: usize,
+        h: usize,
+        ch: usize,
+        step: usize,
+        latency: usize,
+        srcs: [usize; 4],
+        n_srcs: usize,
+    }
+
+    let mut nodes = [NodePlan {
+        w: 0,
+        h: 0,
+        ch: 0,
+        step: 1,
+        latency: 0,
+        srcs: [0; 4],
+        n_srcs: 0,
+    }; 24];
+    let mut n_nodes = 0usize;
+    let mut n_kernels = 0usize;
+    let mut kernel_data_bytes = 0u64;
+
+    let add = |nodes: &mut [NodePlan; 24],
+               n_nodes: &mut usize,
+               nw: usize,
+               nh: usize,
+               ch: usize,
+               step: usize,
+               latency: usize,
+               srcs: &[usize]|
+     -> usize {
+        let id = *n_nodes;
+        let mut s = [0usize; 4];
+        for (i, &src) in srcs.iter().enumerate() {
+            s[i] = src;
+        }
+        nodes[id] = NodePlan {
+            w: nw,
+            h: nh,
+            ch,
+            step,
+            latency,
+            srcs: s,
+            n_srcs: srcs.len(),
+        };
+        *n_nodes += 1;
+        id
+    };
+
+    let same = |nodes: &mut [NodePlan; 24],
+                n_nodes: &mut usize,
+                source: usize,
+                ch: usize,
+                srcs: &[usize]|
+     -> usize {
+        let n = nodes[source];
+        add(nodes, n_nodes, n.w, n.h, ch, n.step, n.latency, srcs)
+    };
+
+    let gaussian = |nodes: &mut [NodePlan; 24],
+                    n_nodes: &mut usize,
+                    n_kernels: &mut usize,
+                    kernel_data_bytes: &mut u64,
+                    source: usize,
+                    sigma: f32|
+     -> usize {
+        let (factor, red_sigma) = blur::geometry(sigma);
+        let n = nodes[source];
+        let reduced = if factor == 1 {
+            source
+        } else {
+            add(
+                nodes,
+                n_nodes,
+                n.w.div_ceil(factor),
+                n.h.div_ceil(factor),
+                n.ch,
+                n.step * factor,
+                n.latency + (factor - 1) * n.step,
+                &[source],
+            )
+        };
+        let klen = kernel_len(red_sigma);
+        let radius = klen / 2;
+        *n_kernels += 1;
+        // kernel + scaled Vec<f32>
+        *kernel_data_bytes = kernel_data_bytes.saturating_add(
+            2u64.saturating_mul(klen as u64)
+                .saturating_mul(size_of::<f32>() as u64),
+        );
+        let horiz = same(nodes, n_nodes, reduced, n.ch, &[reduced]);
+        let hn = nodes[horiz];
+        let vert = add(
+            nodes,
+            n_nodes,
+            hn.w,
+            hn.h,
+            hn.ch,
+            hn.step,
+            hn.latency + radius * hn.step,
+            &[horiz],
+        );
+        if factor == 1 {
+            vert
+        } else {
+            let lat = nodes[vert].latency + factor * n.step;
+            add(nodes, n_nodes, n.w, n.h, n.ch, n.step, lat, &[vert])
+        }
+    };
+
+    let rgb = add(&mut nodes, &mut n_nodes, w, h, 3, 1, 0, &[]);
+    let horiz = add(&mut nodes, &mut n_nodes, w, h, 3, 1, 0, &[rgb]);
+    let vert = add(&mut nodes, &mut n_nodes, w, h, 3, 1, 2, &[horiz]);
+    let xyb = add(&mut nodes, &mut n_nodes, w, h, 3, 1, 2, &[rgb, vert]);
+    let lf = gaussian(
+        &mut nodes,
+        &mut n_nodes,
+        &mut n_kernels,
+        &mut kernel_data_bytes,
+        xyb,
+        SIGMA_LF as f32,
+    );
+    let mf = same(&mut nodes, &mut n_nodes, lf, 3, &[xyb, lf]);
+    let mf_blur = gaussian(
+        &mut nodes,
+        &mut n_nodes,
+        &mut n_kernels,
+        &mut kernel_data_bytes,
+        mf,
+        SIGMA_HF as f32,
+    );
+    let hf = same(&mut nodes, &mut n_nodes, mf_blur, 2, &[mf, mf_blur]);
+    let hf_blur = gaussian(
+        &mut nodes,
+        &mut n_nodes,
+        &mut n_kernels,
+        &mut kernel_data_bytes,
+        hf,
+        SIGMA_UHF as f32,
+    );
+    let output = same(
+        &mut nodes,
+        &mut n_nodes,
+        hf_blur,
+        10,
+        &[lf, mf_blur, hf, hf_blur],
+    );
+
+    let mut lookahead = [0usize; 24];
+    for id in 0..n_nodes {
+        let n = nodes[id];
+        for i in 0..n.n_srcs {
+            let src = n.srcs[i];
+            lookahead[src] = lookahead[src].max(n.latency.saturating_sub(nodes[src].latency));
+        }
+    }
+
+    // Graph::nodes Vec<Node> (pushed n_nodes times from cap 0)
+    let nodes_cap = n_nodes.max(4).next_power_of_two() as u64;
+    let nodes_vec = nodes_cap.saturating_mul(size_of::<Node>() as u64);
+    // Graph::kernels Vec<(Vec<f32>, Vec<f32>)>
+    let kernels_cap = n_kernels.max(4).next_power_of_two() as u64;
+    let kernels_vec = kernels_cap
+        .saturating_mul(size_of::<(Vec<f32>, Vec<f32>)>() as u64)
+        .saturating_add(kernel_data_bytes);
+
+    let slot_b = size_of::<Option<(usize, Row)>>() as u64;
+    let f32_b = size_of::<f32>() as u64;
+    let mut cache_bytes = 0u64;
+    for (id, &node) in nodes[..n_nodes].iter().enumerate() {
+        let support = if id == output {
+            2 * local_halo() + 9
+        } else {
+            2 * lookahead[id] + 9
+        };
+        let capacity = support.div_ceil(node.step).min(node.h).next_power_of_two();
+        let populated = node.h.min(capacity);
+        let slots = (capacity as u64).saturating_mul(slot_b);
+        let rows = (populated as u64)
+            .saturating_mul(node.w as u64)
+            .saturating_mul(node.ch as u64)
+            .saturating_mul(f32_b);
+        cache_bytes = cache_bytes.saturating_add(slots).saturating_add(rows);
+    }
+
+    nodes_vec
+        .saturating_add(kernels_vec)
+        .saturating_add(cache_bytes)
+}
+
 #[archmage::autoversion]
 fn mirror_horizontal(
     _token: archmage::SimdToken,

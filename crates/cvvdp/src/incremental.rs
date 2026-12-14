@@ -2562,6 +2562,334 @@ impl IncrementalState {
     }
 }
 
+/// Exact closed-form heap accounting for [`IncrementalRef`], [`FrameWorkspace`],
+/// [`IncrementalState`], and [`Checkpoint`].
+#[cfg(feature = "zenpsy")]
+pub(crate) mod plan {
+    use super::*;
+    use core::mem::size_of;
+
+    /// Rust `RawVec::MIN_NON_ZERO_CAP` threshold matching liballoc.
+    #[inline]
+    pub(crate) const fn vec_min_non_zero_cap(elem_size: usize) -> usize {
+        if elem_size == 1 {
+            8
+        } else if elem_size <= 1024 {
+            4
+        } else {
+            1
+        }
+    }
+
+    /// Capacity allocated when an empty `Vec<T>` grows once via `resize(len)` / `reserve(len)`.
+    #[inline]
+    pub(crate) const fn vec_grow_once(len: usize, elem_size: usize) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        let min_cap = vec_min_non_zero_cap(elem_size);
+        if len < min_cap { min_cap } else { len }
+    }
+
+    /// Capacity allocated when an empty `Vec<T>` grows via `len` sequential `push()` calls.
+    #[inline]
+    pub(crate) const fn vec_push_cap(len: usize, elem_size: usize) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        let min_cap = vec_min_non_zero_cap(elem_size);
+        let target = if len < min_cap { min_cap } else { len };
+        target.next_power_of_two()
+    }
+
+    /// Simulate one `Vec::extend_from_slice` of `add` elements on amortized capacity `cap`.
+    #[inline]
+    fn vec_extend_sim(cap: &mut usize, len: &mut usize, add: usize, elem_size: usize) {
+        if add == 0 {
+            return;
+        }
+        let needed = len.saturating_add(add);
+        if needed > *cap {
+            let doubled = cap.saturating_mul(2);
+            let min_cap = vec_min_non_zero_cap(elem_size);
+            *cap = doubled.max(needed).max(min_cap);
+        }
+        *len = needed;
+    }
+
+    /// Exact pyramid band count matching `crate::kernels::pyramid::band_frequencies(ppd, w, h).len()`
+    /// with zero heap allocations and pure `no_std` arithmetic.
+    pub(crate) fn band_count(ppd: f32, width: usize, height: usize) -> usize {
+        const MIN_FREQ: f32 = 0.2;
+        let min_dim = width.min(height);
+        if min_dim < 4 {
+            return 1;
+        }
+        let max_levels = (min_dim.ilog2() as usize).saturating_sub(1);
+        let half_ppd = ppd / 2.0;
+        let mut max_band = max_levels;
+        if half_ppd <= MIN_FREQ {
+            max_band = 0;
+        } else {
+            let mut pow = 1.0_f32;
+            for f in 0..14usize {
+                if 0.3228_f32 * pow * half_ppd <= MIN_FREQ {
+                    max_band = f + 1;
+                    break;
+                }
+                pow *= 0.5_f32;
+            }
+        }
+        (max_band + 1).min(max_levels) + 1
+    }
+
+    /// Exact retained heap bytes in [`IncrementalRef`] for `(w, h, n_levels)`.
+    pub(crate) fn ref_retained_bytes(w: usize, h: usize, n_levels: usize) -> u64 {
+        let f32_b = size_of::<f32>() as u64;
+        let rb_b = size_of::<RefBand>() as u64;
+        let mut sum_px = 0u64;
+        let (mut bw, mut bh) = (w, h);
+        for _ in 0..n_levels {
+            sum_px = sum_px.saturating_add((bw as u64).saturating_mul(bh as u64));
+            bw = bw.div_ceil(2);
+            bh = bh.div_ceil(2);
+        }
+        // bands Vec<RefBand> + 6 * sum_px f32 (3 sens + 3 r_p)
+        (n_levels as u64)
+            .saturating_mul(rb_b)
+            .saturating_add(6u64.saturating_mul(sum_px).saturating_mul(f32_b))
+    }
+
+    /// Exact peak heap bytes during `IncrementalRef::new_strided` + input unpack.
+    pub(crate) fn ref_prepare_peak_bytes(w: usize, h: usize, n_levels: usize, unpack: u64) -> u64 {
+        let f32_b = size_of::<f32>() as u64;
+        let gauss_elem_b = size_of::<([Vec<f32>; 3], usize, usize)>() as u64;
+        let mut sum_px = 0u64;
+        let (mut bw, mut bh) = (w, h);
+        for _ in 0..n_levels {
+            sum_px = sum_px.saturating_add((bw as u64).saturating_mul(bh as u64));
+            bw = bw.div_ceil(2);
+            bh = bh.div_ceil(2);
+        }
+
+        let retained = ref_retained_bytes(w, h, n_levels);
+        let freqs = (n_levels as u64).saturating_mul(f32_b);
+        let gauss = (n_levels as u64)
+            .saturating_mul(gauss_elem_b)
+            .saturating_add(3u64.saturating_mul(sum_px).saturating_mul(f32_b));
+        // v_row + v_tmp + exp_l + exp_c + log_l_row (5 * w f32)
+        let rows = 5u64.saturating_mul(w as u64).saturating_mul(f32_b);
+
+        unpack
+            .saturating_add(retained)
+            .saturating_add(freqs)
+            .saturating_add(gauss)
+            .saturating_add(rows)
+    }
+
+    /// Exact peak heap bytes for `FrameWorkspace::compare_strided` on a fresh workspace
+    /// + input unpack + optional owned `Assessment` score storage.
+    pub(crate) fn warm_eval_bytes(
+        w: usize,
+        h: usize,
+        n_levels: usize,
+        unpack: u64,
+        owned_score_bytes: u64,
+    ) -> u64 {
+        let f32_b = size_of::<f32>() as u64;
+        let gauss_slot_b = size_of::<[Vec<f32>; 3]>() as u64;
+        let sum3_b = size_of::<[f64; 3]>() as u64;
+        let usize_b = size_of::<usize>() as u64;
+
+        let mut sum_px_grow = 0u64;
+        let (mut bw, mut bh) = (w, h);
+        for _ in 0..n_levels {
+            sum_px_grow = sum_px_grow
+                .saturating_add(vec_grow_once(bw.saturating_mul(bh), size_of::<f32>()) as u64);
+            bw = bw.div_ceil(2);
+            bh = bh.div_ceil(2);
+        }
+
+        let gauss_hdr = (vec_grow_once(n_levels, size_of::<[Vec<f32>; 3]>()) as u64)
+            .saturating_mul(gauss_slot_b);
+        let gauss_data = 3u64.saturating_mul(sum_px_grow).saturating_mul(f32_b);
+
+        let non_baseband_scratch = if n_levels >= 2 {
+            let n0_grow = vec_grow_once(w.saturating_mul(h), size_of::<f32>()) as u64;
+            let w_grow = vec_grow_once(w, size_of::<f32>()) as u64;
+            let cw_grow = vec_grow_once(w.div_ceil(2), size_of::<f32>()) as u64;
+            let pad_grow = vec_grow_once(w.saturating_add(2 * PU_RADIUS), size_of::<f32>()) as u64;
+            // t_p[0..3] + m_h[0..3] = 6 planes at level 0;
+            // v_row + exp_l + exp_c + m_mm[0..3] + d_out[0..3] = 9 rows of width w;
+            // plus v_tmp (cw) and pad (w + 2*PU_RADIUS).
+            6u64.saturating_mul(n0_grow)
+                .saturating_add(9u64.saturating_mul(w_grow))
+                .saturating_add(cw_grow)
+                .saturating_add(pad_grow)
+                .saturating_mul(f32_b)
+        } else {
+            0
+        };
+
+        let band_sums =
+            (vec_push_cap(n_levels, size_of::<[f64; 3]>()) as u64).saturating_mul(sum3_b);
+        let band_pixels =
+            (vec_push_cap(n_levels, size_of::<usize>()) as u64).saturating_mul(usize_b);
+
+        unpack
+            .saturating_add(gauss_hdr)
+            .saturating_add(gauss_data)
+            .saturating_add(non_baseband_scratch)
+            .saturating_add(band_sums)
+            .saturating_add(band_pixels)
+            .saturating_add(owned_score_bytes)
+    }
+
+    /// Exact retained heap bytes in [`IncrementalState`] after `new_strided` finishes
+    /// (includes `levels` and the populated `IncScratch` retained inside `IncrementalState`).
+    pub(crate) fn patch_session_retained_bytes(w: usize, h: usize, n_levels: usize) -> u64 {
+        let f32_b = size_of::<f32>() as u64;
+        let level_b = size_of::<LevelState>() as u64;
+        let sum3_b = size_of::<[f64; 3]>() as u64;
+
+        let mut total = (n_levels as u64).saturating_mul(level_b);
+        let (mut bw, mut bh) = (w, h);
+        for k in 0..n_levels {
+            let is_baseband = k + 1 == n_levels;
+            let npix = (bw as u64).saturating_mul(bh as u64);
+            // gauss[0..3]: vec![0.0; npix]
+            total = total.saturating_add(3u64.saturating_mul(npix).saturating_mul(f32_b));
+            if !is_baseband {
+                let tiles_x = bw.div_ceil(TILE) as u64;
+                let tiles_y = bh.div_ceil(TILE) as u64;
+                total = total.saturating_add(
+                    tiles_x
+                        .saturating_mul(tiles_y)
+                        .saturating_add(tiles_y)
+                        .saturating_mul(sum3_b),
+                );
+                if bw > PU_PADSIZE && bh > PU_PADSIZE {
+                    // 3 * MaskRowCache::new(bw, true): 3 * ROW_SLOTS * bw f32
+                    total = total.saturating_add(
+                        3u64.saturating_mul(ROW_SLOTS as u64)
+                            .saturating_mul(bw as u64)
+                            .saturating_mul(f32_b),
+                    );
+                }
+            }
+            bw = bw.div_ceil(2);
+            bh = bh.div_ceil(2);
+        }
+
+        // IncScratch populated during the initial full-frame propagate():
+        if n_levels >= 2 {
+            let w_grow = vec_grow_once(w, size_of::<f32>()) as u64;
+            let cw_grow = vec_grow_once(w.div_ceil(2), size_of::<f32>()) as u64;
+            let strip_grow = vec_grow_once(POOL_ROWS.saturating_mul(w), size_of::<f32>()) as u64;
+            let pad_grow = vec_grow_once(w.saturating_add(2 * PU_RADIUS), size_of::<f32>()) as u64;
+            // v_row + exp_l + exp_c + t_p_row[3] + m_mm[3] + d_out[3] + h_out = 13 * w_grow
+            // + v_tmp (cw_grow) + strip_tp[3] (3 * POOL_ROWS * w) + pad
+            let scratch_bytes = 13u64
+                .saturating_mul(w_grow)
+                .saturating_add(cw_grow)
+                .saturating_add(3u64.saturating_mul(strip_grow))
+                .saturating_add(pad_grow)
+                .saturating_mul(f32_b);
+            total = total.saturating_add(scratch_bytes);
+        }
+
+        total
+    }
+
+    /// Exact peak heap bytes allocated during `probe_patch` / `with_probe_patch` / `try_patch`
+    /// on a fresh `Checkpoint` (simulates exact dirty-rect propagation and `Vec` growth).
+    pub(crate) fn patch_probe_bytes(
+        fw: usize,
+        fh: usize,
+        n_levels: usize,
+        rect: Rect,
+        unpack: u64,
+        owned_score_bytes: u64,
+    ) -> u64 {
+        const MAX_LEVELS: usize = 32;
+        let rect0 = rect.clamp(fw, fh);
+        if rect0.is_empty() || n_levels == 0 || n_levels > MAX_LEVELS {
+            return unpack.saturating_add(owned_score_bytes);
+        }
+
+        let mut widths = [0usize; MAX_LEVELS];
+        let mut heights = [0usize; MAX_LEVELS];
+        let (mut bw, mut bh) = (fw, fh);
+        for k in 0..n_levels {
+            widths[k] = bw;
+            heights[k] = bh;
+            bw = bw.div_ceil(2);
+            bh = bh.div_ceil(2);
+        }
+
+        let mut dirty_rects = [Rect::new(0, 0, 0, 0); MAX_LEVELS];
+        dirty_rects[0] = rect0;
+
+        let mut gauss_cap = 0usize;
+        let mut gauss_len = 0usize;
+        let sim_save_gauss = |r: Rect, cap: &mut usize, len: &mut usize| {
+            if r.is_empty() {
+                return;
+            }
+            let gw = r.width();
+            let rows = r.height();
+            for _ in 0..3 {
+                for _ in 0..rows {
+                    vec_extend_sim(cap, len, gw, size_of::<f32>());
+                }
+            }
+        };
+
+        // Level 0 saved before propagate()
+        sim_save_gauss(rect0, &mut gauss_cap, &mut gauss_len);
+
+        // Levels 1..n_levels saved in Step 1 of propagate()
+        for k in 1..n_levels {
+            let dr = reduce_footprint(dirty_rects[k - 1], widths[k], heights[k]);
+            sim_save_gauss(dr, &mut gauss_cap, &mut gauss_len);
+            dirty_rects[k] = dr;
+        }
+
+        // Tile snapshots saved in Step 2 of propagate()
+        let mut tile_cap = 0usize;
+        let mut tile_len = 0usize;
+        for k in 0..n_levels.saturating_sub(1) {
+            let (bw, bh) = (widths[k], heights[k]);
+            let c_rect = dirty_rects[k].union(expand_footprint(dirty_rects[k + 1], bw, bh));
+            if c_rect.is_empty() {
+                continue;
+            }
+            let blur_active = bw > PU_PADSIZE && bh > PU_PADSIZE;
+            let dirty_pool = if blur_active {
+                c_rect.expand(PU_RADIUS, bw, bh).align_tiles(bw, bh)
+            } else {
+                Rect::full(bw, bh)
+            };
+            let tile_rect = dirty_pool.tile_indices();
+            let tw = tile_rect.width();
+            for _ in tile_rect.y0..tile_rect.y1 {
+                vec_extend_sim(&mut tile_cap, &mut tile_len, tw, size_of::<[f64; 3]>());
+            }
+        }
+
+        let bands_bytes = (vec_push_cap(n_levels, size_of::<BandUndo>()) as u64)
+            .saturating_mul(size_of::<BandUndo>() as u64);
+        let gauss_bytes = (gauss_cap as u64).saturating_mul(size_of::<f32>() as u64);
+        let tile_bytes = (tile_cap as u64).saturating_mul(size_of::<[f64; 3]>() as u64);
+
+        unpack
+            .saturating_add(bands_bytes)
+            .saturating_add(gauss_bytes)
+            .saturating_add(tile_bytes)
+            .saturating_add(owned_score_bytes)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2816,6 +3144,29 @@ mod tests {
                     ws_score.jod,
                     (trial.jod - ws_score.jod).abs()
                 );
+            }
+        }
+    }
+
+    #[cfg(feature = "zenpsy")]
+    #[test]
+    fn plan_band_count_matches_band_frequencies() {
+        let dims = [
+            4usize, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 255, 256, 512, 720, 1080,
+            1920, 2160, 3840, 4096,
+        ];
+        for preset in [
+            DisplayPreset::Standard4k,
+            DisplayPreset::StandardFhd,
+            DisplayPreset::MacbookPro16,
+        ] {
+            let ppd = preset.geometry().pixels_per_degree();
+            for &w in &dims {
+                for &h in &dims {
+                    let expected = band_frequencies(ppd, w, h).len();
+                    let got = super::plan::band_count(ppd, w, h);
+                    assert_eq!(got, expected, "{preset:?} {w}x{h} ppd={ppd}");
+                }
             }
         }
     }

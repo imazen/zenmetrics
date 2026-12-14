@@ -553,6 +553,10 @@ impl MargarineRef {
     pub(crate) fn config(&self) -> RdoConfig {
         self.config
     }
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn has_half(&self) -> bool {
+        self.half.is_some()
+    }
     pub fn memory_bytes(&self) -> usize {
         core::mem::size_of::<Self>()
             + self.full.bands.byte_size()
@@ -893,6 +897,403 @@ pub fn compare_jxl(
     maps: MapRequest,
 ) -> RdoResult<RdoEvaluation> {
     MargarineRef::new(reference, config)?.compare(candidate, &mut MargarineScratch::default(), maps)
+}
+
+/// Exact closed-form heap accounting for [`MargarineRef`], [`MargarineScratch`],
+/// `row_psycho::Graph`, `ScaleStream`, `bounded_diff`, and `BufferPool`.
+#[cfg(feature = "zenpsy")]
+pub(crate) mod plan {
+    use super::*;
+    use core::mem::size_of;
+
+    #[inline]
+    pub(crate) const fn aligned(w: usize) -> usize {
+        (w + 15) & !15
+    }
+
+    #[inline]
+    pub(crate) const fn plane_bytes(w: usize, h: usize) -> u64 {
+        (aligned(w) as u64)
+            .saturating_mul(h as u64)
+            .saturating_mul(size_of::<f32>() as u64)
+    }
+
+    #[inline]
+    pub(crate) const fn arc_vec_overhead() -> u64 {
+        // ArcInner<Vec<f32>> = strong + weak + Vec<f32>
+        (2 * size_of::<usize>() + size_of::<Vec<f32>>()) as u64
+    }
+
+    #[inline]
+    pub(crate) const fn has_half_scale(w: usize, h: usize, single_resolution: bool) -> bool {
+        !single_resolution && w >= 15 && h >= 15
+    }
+
+    #[inline]
+    pub(crate) fn check_geometry(w: usize, h: usize) -> RdoResult<()> {
+        geometry(w, h)
+    }
+
+    /// Exact retained heap bytes in [`MargarineRef`] (12 frozen planes per active scale).
+    pub(crate) fn ref_retained_bytes(w: usize, h: usize, single_resolution: bool) -> u64 {
+        let scale_ret = |sw: usize, sh: usize| -> u64 {
+            12u64.saturating_mul(plane_bytes(sw, sh).saturating_add(arc_vec_overhead()))
+        };
+        let full = scale_ret(w, h);
+        let half = if has_half_scale(w, h, single_resolution) {
+            scale_ret(w.div_ceil(2), h.div_ceil(2))
+        } else {
+            0
+        };
+        full.saturating_add(half)
+    }
+
+    /// Peak heap bytes of `mask::precompute_reference_mask` with a 0-capacity `BufferPool`.
+    fn precompute_mask_peak(sw: usize, sh: usize) -> u64 {
+        let p_full = plane_bytes(sw, sh);
+        let (factor, red_sigma) = crate::blur::geometry(crate::consts::MASK_RADIUS);
+        let klen = row_psycho::kernel_len(red_sigma);
+        let k_bytes = 2u64
+            .saturating_mul(klen as u64)
+            .saturating_mul(size_of::<f32>() as u64);
+
+        let blur_peak = if factor == 1 {
+            let p_ring = plane_bytes(sw, sh.min(klen));
+            // diff + ring + blurred + kernel/scaled
+            p_full
+                .saturating_mul(2)
+                .saturating_add(p_ring)
+                .saturating_add(k_bytes)
+        } else {
+            let rw = sw.div_ceil(factor);
+            let rh = sh.div_ceil(factor);
+            let p_red = plane_bytes(rw, rh);
+            let p_ring = plane_bytes(rw, rh.min(klen));
+            // Phase 1: diff + reduced + ring + filtered + kernel/scaled
+            let phase1 = p_full
+                .saturating_add(p_red.saturating_mul(2))
+                .saturating_add(p_ring)
+                .saturating_add(k_bytes);
+            // Phase 2: diff + reduced + filtered + blurred
+            let phase2 = p_full
+                .saturating_mul(2)
+                .saturating_add(p_red.saturating_mul(2));
+            phase1.max(phase2)
+        };
+
+        // After diff drops: blurred + mask + 12 Arc headers allocated during freeze()
+        let final_peak = p_full
+            .saturating_mul(2)
+            .saturating_add(12u64.saturating_mul(arc_vec_overhead()));
+        blur_peak.max(final_peak)
+    }
+
+    /// Heap bytes lazily allocated by `std::sync::Mutex` on Apple targets
+    /// (`Box<pthread_mutex_t>` = 64 B) when `BufferPool` is first locked.
+    const MUTEX_HEAP_BYTES: u64 = if cfg!(target_vendor = "apple") { 64 } else { 0 };
+
+    /// Exact peak heap bytes during `CachedScale::prepare(sw, sh)` (graph remains live until exit).
+    fn scale_prepare_peak(sw: usize, sh: usize) -> u64 {
+        let graph = row_psycho::plan_graph_bytes(sw, sh);
+        let bands = 10u64.saturating_mul(plane_bytes(sw, sh));
+        let mask = precompute_mask_peak(sw, sh);
+        graph
+            .saturating_add(bands)
+            .saturating_add(mask)
+            .saturating_add(MUTEX_HEAP_BYTES)
+    }
+
+    /// Exact peak heap bytes inside `MargarineRef::new_with_pulse` (excluding input unpack).
+    pub(crate) fn ref_prepare_peak_bytes(w: usize, h: usize, single_resolution: bool) -> u64 {
+        let full_peak = scale_prepare_peak(w, h);
+        if has_half_scale(w, h, single_resolution) {
+            let full_ret = 12u64.saturating_mul(plane_bytes(w, h).saturating_add(arc_vec_overhead()));
+            let half_peak = full_ret.saturating_add(scale_prepare_peak(w.div_ceil(2), h.div_ceil(2)));
+            full_peak.max(half_peak)
+        } else {
+            full_peak
+        }
+    }
+
+    /// Stack-only exact simulator of `image::BufferPool::with_capacity(32)`.
+    ///
+    /// When `worst_eviction` is `true` (used for conservative upper bounds under
+    /// concurrent `rayon::join` interleavings), a full pool evicts its smallest
+    /// cached buffer whenever a larger buffer arrives — strictly upper-bounding
+    /// every possible thread schedule and `swap_remove` order.
+    struct PoolSim {
+        bufs: [usize; 32],
+        len: usize,
+        vec_cap: usize,
+        live: u64,
+        peak: u64,
+        worst_eviction: bool,
+    }
+
+    impl PoolSim {
+        const fn new(worst_eviction: bool) -> Self {
+            Self {
+                bufs: [0; 32],
+                len: 0,
+                vec_cap: 0,
+                live: 0,
+                peak: 0,
+                worst_eviction,
+            }
+        }
+
+        fn take(&mut self, needed_elems: usize) {
+            if let Some(pos) = self.bufs[..self.len].iter().position(|&c| c == needed_elems) {
+                self.len -= 1;
+                self.bufs[pos] = self.bufs[self.len];
+            } else {
+                let bytes = (needed_elems as u64).saturating_mul(size_of::<f32>() as u64);
+                self.live = self.live.saturating_add(bytes);
+                if self.live > self.peak {
+                    self.peak = self.live;
+                }
+            }
+        }
+
+        fn put(&mut self, elems: usize) {
+            if self.len < 32 {
+                if self.len == self.vec_cap {
+                    let old_cap = self.vec_cap;
+                    self.vec_cap = (self.vec_cap * 2).max(4);
+                    let delta = ((self.vec_cap - old_cap) as u64)
+                        .saturating_mul(size_of::<Vec<f32>>() as u64);
+                    self.live = self.live.saturating_add(delta);
+                    if self.live > self.peak {
+                        self.peak = self.live;
+                    }
+                }
+                self.bufs[self.len] = elems;
+                self.len += 1;
+            } else if self.worst_eviction {
+                // Evict the smallest cached buffer if incoming is larger; otherwise drop incoming.
+                let mut min_idx = 0usize;
+                for i in 1..self.len {
+                    if self.bufs[i] < self.bufs[min_idx] {
+                        min_idx = i;
+                    }
+                }
+                if elems > self.bufs[min_idx] {
+                    let evicted = (self.bufs[min_idx] as u64).saturating_mul(size_of::<f32>() as u64);
+                    self.bufs[min_idx] = elems;
+                    self.live = self.live.saturating_sub(evicted);
+                } else {
+                    let bytes = (elems as u64).saturating_mul(size_of::<f32>() as u64);
+                    self.live = self.live.saturating_sub(bytes);
+                }
+            } else {
+                let bytes = (elems as u64).saturating_mul(size_of::<f32>() as u64);
+                self.live = self.live.saturating_sub(bytes);
+            }
+        }
+
+        fn note_temp(&mut self, bytes: u64) {
+            let p = self.live.saturating_add(bytes);
+            if p > self.peak {
+                self.peak = p;
+            }
+        }
+    }
+
+    fn strip_height_at(y: usize, total_h: usize, halo: usize) -> usize {
+        let start = y.saturating_sub(halo) / 4 * 4;
+        let end = (y + 128).min(total_h);
+        let bottom = (end + halo).div_ceil(4).saturating_mul(4).min(total_h);
+        bottom - start
+    }
+
+    fn step_scale_strip(
+        pool: &mut PoolSim,
+        sw: usize,
+        sh_strip: usize,
+        prev_h: &mut Option<usize>,
+        parallel_malta: bool,
+    ) {
+        // 1. release() previous ScaleWork (10 bands + 3 ac)
+        if let Some(ph) = prev_h.take() {
+            let prev_elems = aligned(sw).saturating_mul(ph);
+            for _ in 0..13 {
+                pool.put(prev_elems);
+            }
+        }
+
+        let strip_elems = aligned(sw).saturating_mul(sh_strip);
+
+        // 2. graph.prepare(): PsychoImage::from_pool (10 planes)
+        for _ in 0..10 {
+            pool.take(strip_elems);
+        }
+
+        // 3. bounded_diff::compute (channel 0 & channel 1 via maybe_join, then blue)
+        let pad_elems = aligned(sw + 8).saturating_mul(sh_strip + 8);
+        if parallel_malta {
+            // Worst-case concurrent 2-thread interleaving inside rayon::join:
+            // both channels can simultaneously hold uhf + hf + mf + padded.
+            pool.take(pad_elems);
+            pool.take(pad_elems);
+            for _ in 0..6 {
+                pool.take(strip_elems);
+            }
+            pool.put(pad_elems);
+            pool.put(pad_elems);
+            // Both channels recycle hf + mf (4 planes total)
+            for _ in 0..4 {
+                pool.put(strip_elems);
+            }
+        } else {
+            for _ in 0..2 {
+                for _ in 0..3 {
+                    pool.take(pad_elems);
+                    pool.take(strip_elems);
+                    pool.put(pad_elems);
+                }
+                pool.put(strip_elems);
+                pool.put(strip_elems);
+            }
+        }
+        // blue plane
+        pool.take(strip_elems);
+
+        // 4. mask::apply_mask_correction_precomputed
+        pool.take(strip_elems); // diff1
+        let (factor, red_sigma) = crate::blur::geometry(crate::consts::MASK_RADIUS);
+        let klen = row_psycho::kernel_len(red_sigma);
+        let k_bytes = 2u64
+            .saturating_mul(klen as u64)
+            .saturating_mul(size_of::<f32>() as u64);
+        if factor == 1 {
+            let ring_elems = aligned(sw).saturating_mul(sh_strip.min(klen));
+            pool.take(ring_elems);
+            pool.take(strip_elems); // blurred1
+            pool.note_temp(k_bytes);
+            pool.put(ring_elems);
+        } else {
+            let rw = sw.div_ceil(factor);
+            let rh = sh_strip.div_ceil(factor);
+            let red_elems = aligned(rw).saturating_mul(rh);
+            let ring_elems = aligned(rw).saturating_mul(rh.min(klen));
+            pool.take(red_elems); // reduced
+            pool.take(ring_elems); // ring
+            pool.take(red_elems); // filtered
+            pool.note_temp(k_bytes);
+            pool.put(ring_elems);
+            pool.take(strip_elems); // blurred1
+            pool.put(red_elems); // reduced
+            pool.put(red_elems); // filtered
+        }
+        pool.put(strip_elems); // diff1
+        pool.put(strip_elems); // blurred1
+
+        *prev_h = Some(sh_strip);
+    }
+
+    /// Exact peak heap bytes inside `MargarineRef::compare_rows` for evaluation box
+    /// `(ew, eh)` with `has_half` determined by the parent reference (excluding input
+    /// unpack and caller-owned output `diffmap` if tracked separately in `output`).
+    ///
+    /// Returns `(estimate, upper_bound)`:
+    /// - When `parallel_malta` is `false` (no `rayon` feature or 1 core), `estimate == upper_bound`
+    ///   is deterministic and exact.
+    /// - When `parallel_malta` is `true`, `estimate` models typical staggered execution while
+    ///   `upper_bound` models worst-case 2-way lockstep overlap and adversarial pool retention
+    ///   so every possible `rayon::join` interleaving is strictly bounded.
+    pub(crate) fn compare_peak_bytes(
+        ew: usize,
+        eh: usize,
+        has_half: bool,
+        include_map_in_scratch: bool,
+        parallel_malta: bool,
+        bnd_parallel: bool,
+    ) -> (u64, u64) {
+        let f32_b = size_of::<f32>() as u64;
+        let hw = ew.div_ceil(2);
+        let hh = eh.div_ceil(2);
+
+        // Fixed per-call allocations live across the entire row loop:
+        // full_stream.graph + full_stream.row + row (+ half_stream.graph + half_stream.row)
+        // plus any lazy `BufferPool` mutex box on Apple targets.
+        let mut fixed = row_psycho::plan_graph_bytes(ew, eh)
+            .saturating_add(2u64.saturating_mul(ew as u64).saturating_mul(f32_b))
+            .saturating_add(MUTEX_HEAP_BYTES);
+        if has_half {
+            fixed = fixed
+                .saturating_add(row_psycho::plan_graph_bytes(hw, hh))
+                .saturating_add((hw as u64).saturating_mul(f32_b));
+        }
+        if include_map_in_scratch {
+            fixed = fixed.saturating_add(
+                (ew as u64)
+                    .saturating_mul(eh as u64)
+                    .saturating_mul(f32_b),
+            );
+        }
+
+        let sim = |par: bool, worst_eviction: bool| -> u64 {
+            let halo = 4usize.max(crate::blur::support(crate::consts::MASK_RADIUS) + 3);
+            let mut pool = PoolSim::new(worst_eviction);
+            let mut full_prev: Option<usize> = None;
+            let mut half_prev: Option<usize> = None;
+
+            let last_full = ((eh.saturating_sub(1)) / 128) * 128;
+            let last_half_pair = (last_full / 256) * 256;
+            let mut y = 0usize;
+            while y < eh {
+                let fh = strip_height_at(y, eh, halo);
+                step_scale_strip(&mut pool, ew, fh, &mut full_prev, par);
+                if has_half && y.is_multiple_of(256) {
+                    let h_strip = strip_height_at(y / 2, hh, halo);
+                    step_scale_strip(&mut pool, hw, h_strip, &mut half_prev, par);
+                }
+                if y >= 512 && y + 128 < last_half_pair {
+                    y = last_half_pair;
+                } else {
+                    y = y.saturating_add(128);
+                }
+            }
+            // Mirror `compare_rows` return order: `row` drops first, then
+            // `half_stream` and `full_stream` run `Drop::drop -> self.release()`,
+            // growing `BufferPool::buffers` while `graph` & `stream.row` are still live.
+            let row_b = (ew as u64).saturating_mul(f32_b);
+            let mut peak = fixed.saturating_add(pool.peak);
+            if let Some(ph) = half_prev.take() {
+                let prev_elems = aligned(hw).saturating_mul(ph);
+                for _ in 0..13 {
+                    pool.put(prev_elems);
+                }
+                peak = peak.max(fixed.saturating_sub(row_b).saturating_add(pool.peak));
+            }
+            if let Some(ph) = full_prev.take() {
+                let prev_elems = aligned(ew).saturating_mul(ph);
+                for _ in 0..13 {
+                    pool.put(prev_elems);
+                }
+                peak = peak.max(fixed.saturating_sub(row_b).saturating_add(pool.peak));
+            }
+            peak
+        };
+
+        let est = if parallel_malta {
+            // Typical rayon::join overlap sits between serial and full lockstep;
+            // serial + 1 extra padded plane closely matches median observed peak.
+            let ser = sim(false, false);
+            let par_exact = sim(true, false);
+            ser.midpoint(par_exact)
+        } else {
+            sim(false, false)
+        };
+        let bnd = if bnd_parallel {
+            // Max over both exact FIFO and largest-retained pool eviction under 2-way lockstep,
+            // plus also serial-early/parallel-late (simulated via worst_eviction = true).
+            sim(true, true).max(sim(true, false)).max(est)
+        } else {
+            est
+        };
+        (est, bnd)
+    }
 }
 
 #[cfg(test)]

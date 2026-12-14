@@ -390,3 +390,305 @@ impl Scratch {
         }
     }
 }
+
+/// Exact closed-form heap accounting for [`crate::zenpsy::CvvdpSpatial`].
+///
+/// Tracks every buffer owned or temporarily allocated by `NativeCvvdp`,
+/// `Scratch::new`, `build_one_side_warm_ref_into`, `build_one_side_dist_into`,
+/// `fold_bands_parallel` / `fold_bands_sequential`, and `DiffmapAccum`.
+#[cfg(feature = "zenpsy")]
+pub(crate) mod plan {
+    use super::*;
+    use crate::incremental::plan::{vec_grow_once, vec_push_cap};
+    use crate::kernels::masking::PU_PADSIZE;
+    use crate::pyramid::Band;
+    use core::mem::size_of;
+
+    /// Exact retained heap bytes in `PreparedCvvdpSpatial` (`NativeCvvdp`) after
+    /// `warm_linear_reference_strided` finishes.
+    ///
+    /// Note: `Scratch::new` pre-allocates `weber_ref[0..3].log_l_bkg`, and
+    /// `finish_weber_from_shared_l` calls `log_l_bkg.clear()` on channels 1 and 2
+    /// (freeing their inner `Vec<f32>` buffers while keeping outer capacities).
+    pub(crate) fn spatial_retained_bytes(w: usize, h: usize, n_levels: usize) -> u64 {
+        let f32_b = size_of::<f32>() as u64;
+        let band_b = size_of::<Band>() as u64;
+        let vec_b = size_of::<Vec<f32>>() as u64;
+        let q_b = size_of::<[f32; 3]>() as u64;
+
+        let n0 = (w as u64).saturating_mul(h as u64);
+        let nl = n_levels as u64;
+        let mut sum_px = 0u64;
+        let (mut bw, mut bh) = (w, h);
+        for _ in 0..n_levels {
+            sum_px = sum_px.saturating_add((bw as u64).saturating_mul(bh as u64));
+            bw = bw.div_ceil(2);
+            bh = bh.div_ceil(2);
+        }
+
+        // NativeCvvdp::freqs (`Vec::with_capacity(n_levels)` from band_frequencies)
+        let freqs = nl.saturating_mul(f32_b);
+        // 6 full-resolution DKL planes (dist_a/rg/vy + ref_a/rg/vy)
+        let dkl = 6u64.saturating_mul(n0).saturating_mul(f32_b);
+        // weber_ref[0..3]: 3 band pyramids + ch0 log_l_bkg (ch1/ch2 inner vecs cleared)
+        let weber_ref = 3u64
+            .saturating_mul(nl)
+            .saturating_mul(band_b.saturating_add(vec_b))
+            .saturating_add(4u64.saturating_mul(sum_px).saturating_mul(f32_b));
+        // weber_dist[0..3]: 3 band pyramids + 3 log_l_bkg pyramids (not yet cleared)
+        let weber_dist = 3u64
+            .saturating_mul(nl)
+            .saturating_mul(band_b.saturating_add(vec_b))
+            .saturating_add(6u64.saturating_mul(sum_px).saturating_mul(f32_b));
+        // weber_cache_dist[0..3]: 3 * (gauss_img + gauss_l)
+        let weber_cache_dist = 6u64
+            .saturating_mul(nl)
+            .saturating_mul(band_b)
+            .saturating_add(6u64.saturating_mul(sum_px).saturating_mul(f32_b));
+        // q_per_ch: Vec::with_capacity(n_levels)
+        let q_per_ch = nl.saturating_mul(q_b);
+
+        freqs
+            .saturating_add(dkl)
+            .saturating_add(weber_ref)
+            .saturating_add(weber_dist)
+            .saturating_add(weber_cache_dist)
+            .saturating_add(q_per_ch)
+    }
+
+    /// Exact peak heap bytes during `CvvdpSpatial::warm_reference` (`est`, `bnd`).
+    pub(crate) fn spatial_prepare_peak_bytes(
+        w: usize,
+        h: usize,
+        n_levels: usize,
+        unpack: u64,
+        est_t: usize,
+        bnd_t: usize,
+    ) -> (u64, u64) {
+        let f32_b = size_of::<f32>() as u64;
+        let band_b = size_of::<Band>() as u64;
+        let vec_b = size_of::<Vec<f32>>() as u64;
+
+        let mut sum_px = 0u64;
+        let mut sum_px_grow = 0u64;
+        let mut bb_px = 0u64;
+        let mut bb_px_grow = 0u64;
+        let (mut bw, mut bh) = (w, h);
+        for k in 0..n_levels {
+            let np = (bw as u64).saturating_mul(bh as u64);
+            let np_g = vec_grow_once(bw.saturating_mul(bh), size_of::<f32>()) as u64;
+            sum_px = sum_px.saturating_add(np);
+            sum_px_grow = sum_px_grow.saturating_add(np_g);
+            if k + 1 == n_levels {
+                bb_px = np;
+                bb_px_grow = np_g;
+            }
+            bw = bw.div_ceil(2);
+            bh = bh.div_ceil(2);
+        }
+
+        // Initial Scratch::new holds weber_ref[1..2].log_l_bkg before clear()
+        let initial_scratch = spatial_retained_bytes(w, h, n_levels)
+            .saturating_add(2u64.saturating_mul(sum_px).saturating_mul(f32_b));
+
+        // Local caches inside build_one_side_warm_ref_into:
+        // c0.gauss_l + c1.gauss_img + c2.gauss_img (grown via push + extend_from_slice/resize)
+        let gauss_hdr = (vec_push_cap(n_levels, size_of::<Band>()) as u64).saturating_mul(band_b);
+        let local_gauss =
+            3u64.saturating_mul(gauss_hdr.saturating_add(sum_px_grow.saturating_mul(f32_b)));
+
+        // c0.l_exp: n_levels - 1 non-baseband expanded luma planes
+        let l_exp_len = n_levels.saturating_sub(1);
+        let local_l_exp = (vec_push_cap(l_exp_len, size_of::<Vec<f32>>()) as u64)
+            .saturating_mul(vec_b)
+            .saturating_add(sum_px_grow.saturating_sub(bb_px_grow).saturating_mul(f32_b));
+
+        // PyramidScratch::vscratch + parallel map_rows_scratch row buffers
+        let dw0 = w.div_ceil(2);
+        let reduce_row_len = w.saturating_add(2usize.saturating_mul(dw0.saturating_add(24)));
+        let expand_row_len = 2usize.saturating_mul(dw0).saturating_add(w);
+        let max_row_len = reduce_row_len.max(expand_row_len);
+        let vscratch_serial = 3u64
+            .saturating_mul(vec_grow_once(max_row_len, size_of::<f32>()) as u64)
+            .saturating_mul(f32_b);
+
+        let n0 = w.saturating_mul(h);
+        let par_bands = crate::par::n_bands(n0);
+        let par_rows_for = |t: usize| -> u64 {
+            if cfg!(feature = "parallel") && t > 1 && par_bands > 1 {
+                let workers = t.min(par_bands) as u64;
+                workers
+                    .saturating_mul(max_row_len as u64)
+                    .saturating_mul(f32_b)
+            } else {
+                0
+            }
+        };
+
+        let _ = bb_px;
+        let base = unpack
+            .saturating_add(initial_scratch)
+            .saturating_add(local_gauss)
+            .saturating_add(local_l_exp)
+            .saturating_add(vscratch_serial);
+
+        let est = base.saturating_add(par_rows_for(est_t));
+        // Small headroom for Rayon join task closures & allocator alignment.
+        let slack = if cfg!(feature = "parallel") && bnd_t > 1 {
+            if par_bands > 1 { 4096 } else { 2048 }
+        } else {
+            128
+        };
+        let bnd = base
+            .saturating_add(par_rows_for(bnd_t))
+            .saturating_add(slack);
+        (est, bnd)
+    }
+
+    /// Exact delta peak heap bytes during `PreparedCvvdpSpatial::evaluate` /
+    /// `with_evaluation` above `spatial_retained_bytes` (`est`, `bnd`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn spatial_warm_eval_bytes(
+        w: usize,
+        h: usize,
+        n_levels: usize,
+        unpack: u64,
+        want_map: bool,
+        owned_score_bytes: u64,
+        est_t: usize,
+        bnd_t: usize,
+    ) -> (u64, u64) {
+        let f32_b = size_of::<f32>() as u64;
+        let vec_b = size_of::<Vec<f32>>() as u64;
+        let bws_b = size_of::<BandWorkspace>() as u64;
+
+        let n0 = (w as u64).saturating_mul(h as u64);
+        let mut sum_px = 0u64;
+        let mut sum_px_grow = 0u64;
+        let mut bb_px = 0u64;
+        let mut bb_px_grow = 0u64;
+        let mut pu_h_all_bytes = 0u64;
+        let mut pu_h_max_bytes = 0u64;
+
+        let (mut bw, mut bh) = (w, h);
+        for k in 0..n_levels {
+            let np = (bw as u64).saturating_mul(bh as u64);
+            let np_g = vec_grow_once(bw.saturating_mul(bh), size_of::<f32>()) as u64;
+            sum_px = sum_px.saturating_add(np);
+            sum_px_grow = sum_px_grow.saturating_add(np_g);
+            let is_baseband = k + 1 == n_levels;
+            if is_baseband {
+                bb_px = np;
+                bb_px_grow = np_g;
+            } else if bw > PU_PADSIZE && bh > PU_PADSIZE {
+                let pu = (vec_grow_once(14usize.saturating_mul(bw), size_of::<f32>()) as u64)
+                    .saturating_mul(f32_b);
+                pu_h_all_bytes = pu_h_all_bytes.saturating_add(pu);
+                pu_h_max_bytes = pu_h_max_bytes.max(pu);
+            }
+            bw = bw.div_ceil(2);
+            bh = bh.div_ceil(2);
+        }
+
+        // weber_cache_dist[0].l_exp allocated BEFORE weber_dist[0..3].log_l_bkg.clear()
+        let l_exp_len = n_levels.saturating_sub(1);
+        let l_exp_bytes = (vec_push_cap(l_exp_len, size_of::<Vec<f32>>()) as u64)
+            .saturating_mul(vec_b)
+            .saturating_add(sum_px_grow.saturating_sub(bb_px_grow).saturating_mul(f32_b));
+
+        // PyramidScratch::vscratch inside weber_cache_dist[0..3]
+        let dw0 = w.div_ceil(2);
+        let reduce_row_len = w.saturating_add(2usize.saturating_mul(dw0.saturating_add(24)));
+        let expand_row_len = 2usize.saturating_mul(dw0).saturating_add(w);
+        let max_row_len = reduce_row_len.max(expand_row_len);
+        let vscratch_bytes = 3u64
+            .saturating_mul(vec_grow_once(max_row_len, size_of::<f32>()) as u64)
+            .saturating_mul(f32_b);
+
+        // DiffmapAccum (3 * w*h f32) + diffmap_out (1 * w*h f32)
+        let diffmap_bytes = if want_map {
+            4u64.saturating_mul(vec_grow_once(w.saturating_mul(h), size_of::<f32>()) as u64)
+                .saturating_mul(f32_b)
+        } else {
+            0
+        };
+
+        // weber_dist[0..3].log_l_bkg.clear() frees 3 * sum_px * 4 bytes!
+        let freed_dist_log = 3u64.saturating_mul(sum_px).saturating_mul(f32_b);
+
+        let par_bands = crate::par::n_bands(w.saturating_mul(h));
+
+        let delta_for = |t: usize| -> u64 {
+            let is_par = cfg!(feature = "parallel") && t > 1;
+            let par_pyr_rows = if is_par && par_bands > 1 {
+                (t.min(par_bands) as u64)
+                    .saturating_mul(max_row_len as u64)
+                    .saturating_mul(f32_b)
+            } else {
+                0
+            };
+
+            // Peak 1: end of fill_l_expands (before weber_dist.log_l_bkg.clear()).
+            let peak1 = unpack
+                .saturating_add(l_exp_bytes)
+                .saturating_add(vscratch_bytes)
+                .saturating_add(par_pyr_rows);
+
+            // Peak 2: inside fold_bands (+ optional diffmap + owned score vecs).
+            // Parallel fold allocates one BandWorkspace per level; sequential uses band_ws[0].
+            let band_ws_bytes = if is_par {
+                let hdr = (vec_push_cap(n_levels, size_of::<BandWorkspace>()) as u64)
+                    .saturating_mul(bws_b);
+                // Non-baseband: 15 planes (6 t_p/r_p + 3 d + 3 m_mm + 3 term); baseband: 3 d planes
+                let non_bb = 15u64
+                    .saturating_mul(sum_px_grow.saturating_sub(bb_px_grow))
+                    .saturating_mul(f32_b);
+                let bb = 3u64.saturating_mul(bb_px_grow).saturating_mul(f32_b);
+                // Parallel pu_blur_fused_minabs_scaled allocates per-band 14*bw rings via map_rows_scratch
+                let par_pu_rings = if par_bands > 1 && w > PU_PADSIZE && h > PU_PADSIZE {
+                    (t.min(par_bands) as u64)
+                        .saturating_mul(14u64)
+                        .saturating_mul(w as u64)
+                        .saturating_mul(f32_b)
+                } else {
+                    0
+                };
+                // collect_bands partial sums vec (tiny: <= 32 * 8 B per channel)
+                let par_pool_vec = (par_bands as u64).saturating_mul(32);
+                hdr.saturating_add(non_bb)
+                    .saturating_add(bb)
+                    .saturating_add(pu_h_all_bytes)
+                    .saturating_add(par_pu_rings)
+                    .saturating_add(par_pool_vec)
+            } else {
+                let hdr =
+                    (vec_push_cap(1, size_of::<BandWorkspace>()) as u64).saturating_mul(bws_b);
+                let n0_grow = vec_grow_once(w.saturating_mul(h), size_of::<f32>()) as u64;
+                // Sequential: band_ws[0] grows to level-0 pixel count (15 planes if n_levels >= 2, else 9)
+                let planes = if n_levels >= 2 { 15u64 } else { 9u64 };
+                hdr.saturating_add(planes.saturating_mul(n0_grow).saturating_mul(f32_b))
+                    .saturating_add(pu_h_max_bytes)
+            };
+
+            let peak2 = unpack
+                .saturating_add(l_exp_bytes)
+                .saturating_add(vscratch_bytes)
+                .saturating_add(band_ws_bytes)
+                .saturating_add(diffmap_bytes)
+                .saturating_add(owned_score_bytes)
+                .saturating_sub(freed_dist_log);
+
+            let _ = (n0, bb_px);
+            peak1.max(peak2)
+        };
+
+        let est = delta_for(est_t);
+        let slack = if cfg!(feature = "parallel") && bnd_t > 1 {
+            if par_bands > 1 { 4096 } else { 2048 }
+        } else {
+            128
+        };
+        let bnd = delta_for(bnd_t).saturating_add(slack);
+        (est, bnd)
+    }
+}

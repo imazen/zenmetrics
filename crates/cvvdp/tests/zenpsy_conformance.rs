@@ -581,3 +581,81 @@ fn spatial_adapter_independent_strides_and_lending_allocate_zero() {
         inc_alloc
     );
 }
+
+#[test]
+fn closed_form_resource_plans_exact_retained_and_context_init() {
+    use zenpsy_api::{
+        FrameSpec, MemoryAmount, MemoryFootprint, Metric, OutputDelivery, PrepareReference,
+        ResourceQuery, plan_prepare,
+    };
+
+    let (w, h) = (128u32, 96u32);
+    let buf: [Vec<f32>; 3] = core::array::from_fn(|_| vec![0.25f32; (w * h) as usize]);
+    let frame = mk_frame(&buf, w, h);
+    let spec = FrameSpec::from_frame(&frame);
+
+    // Incremental Cvvdp: always serial, zero context_init, exact retained/prepare/eval/patch.
+    let inc = Cvvdp::new(DisplayPreset::Standard4k);
+    let inc_prep = plan_prepare(&inc, &ResourceQuery::new(spec.clone())).unwrap();
+    assert_eq!(inc_prep.context_init(), MemoryFootprint::ZERO);
+    let inc_ret = match inc_prep.retained().host() {
+        MemoryAmount::Exact(b) => b,
+        other => panic!("expected exact retained, got {other:?}"),
+    };
+    assert_eq!(
+        inc.reference_memory(w, h).unwrap().persistent_bytes,
+        inc_ret
+    );
+    assert!(inc_prep.prepare_peak().host().estimate_bytes().unwrap() >= inc_ret);
+    let prepared = prepare_reference(&inc, &frame, EvalOpts::new()).unwrap();
+    let splan = prepared
+        .plan_patch_session(&ResourceQuery::new(spec.clone()))
+        .unwrap();
+    assert!(matches!(splan.retained().host(), MemoryAmount::Exact(_)));
+    let session = prepared
+        .prepare_patch_session(&frame, EvalOpts::new())
+        .unwrap();
+    let rect = PixelRect::new(8, 8, 16, 16);
+    let pplan = session
+        .plan_patch(
+            rect,
+            &ResourceQuery::new(spec.clone().with_size(rect.width, rect.height)),
+        )
+        .unwrap();
+    assert!(matches!(
+        pplan.eval_scratch().host(),
+        MemoryAmount::Exact(_)
+    ));
+
+    // Spatial CvvdpSpatial: exact retained, feature-gated context_init, exact owned map output.
+    let spatial = CvvdpSpatial::new(DisplayPreset::Standard4k);
+    let sp_prep = plan_prepare(&spatial, &ResourceQuery::new(spec.clone())).unwrap();
+    if cfg!(feature = "parallel") {
+        assert!(sp_prep.context_init().host().estimate_bytes().unwrap() > 0);
+    } else {
+        assert_eq!(sp_prep.context_init(), MemoryFootprint::ZERO);
+    }
+    assert!(matches!(sp_prep.retained().host(), MemoryAmount::Exact(_)));
+
+    let sp_own = spatial
+        .plan_resources(
+            &ResourceQuery::new(spec.clone())
+                .with_map(MAP_KEY)
+                .with_delivery(OutputDelivery::Owned),
+        )
+        .unwrap();
+    let expected_map_out = u64::from(w) * u64::from(h) * 4
+        + core::mem::size_of::<zenpsy_api::helpers::MapData>() as u64;
+    assert_eq!(
+        sp_own.output().host(),
+        MemoryAmount::Exact(expected_map_out)
+    );
+    let sp_lend = spatial
+        .plan_resources(
+            &ResourceQuery::new(spec)
+                .with_map(MAP_KEY)
+                .with_delivery(OutputDelivery::Lending),
+        )
+        .unwrap();
+    assert_eq!(sp_lend.output().host(), MemoryAmount::ZERO);
+}
