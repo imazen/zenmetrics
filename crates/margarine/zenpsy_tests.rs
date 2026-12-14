@@ -3,7 +3,9 @@ use api::zenpixels::*;
 use how_far::{AsStopReason, Pulse, Report, Stop, StopReason};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use zenpsy_testkit::{
-    MetricProfile, assert_conformance, check_metric, check_prepared, check_regions, pulse,
+    MetricProfile, assert_conformance, check_erased_resource_plan, check_map_semantics,
+    check_metric, check_prepared, check_prepared_resource_plan, check_region_resource_plan,
+    check_regions, check_resource_plan, pulse,
 };
 fn packed(data: &[u8], w: usize, h: usize) -> FrameView<'_> {
     FrameView::Packed(PixelView::new(data, w as u32, h as u32, w * 3, &formats::RGB8_SRGB).unwrap())
@@ -198,9 +200,18 @@ fn profile() -> MetricProfile {
 #[test]
 fn shared_metric_preparation_and_region_contracts() {
     let mut metric = MargarineMetric::default();
-    assert_conformance(check_metric(&mut metric, &profile()));
-    assert_conformance(check_prepared(&mut metric, &profile()));
-    assert_conformance(check_regions(&metric, &profile()));
+    let p = profile();
+    assert_conformance(check_metric(&mut metric, &p));
+    assert_conformance(check_map_semantics(&mut metric, &p));
+    assert_conformance(check_prepared(&mut metric, &p));
+    assert_conformance(check_regions(&metric, &p));
+    assert_conformance(check_resource_plan(&metric, &p));
+    assert_conformance(check_prepared_resource_plan(&metric, &p));
+    assert_conformance(check_region_resource_plan(&metric, &p));
+    assert_conformance(check_erased_resource_plan(
+        &zenpsy_api::Erased::new(metric),
+        &p,
+    ));
 }
 #[test]
 fn shared_pulse_contracts_require_real_progress_at_every_checkpoint() {
@@ -497,4 +508,158 @@ fn non_reporting_pulse_never_plans_and_keeps_both_stop_reasons() {
             api::stop_reason,
         );
     }
+}
+
+#[test]
+fn closed_form_resource_plans_exact_retained_regions_and_modes() {
+    let (w, h) = (128usize, 96usize);
+    let (_, pa) = crate::rdo::tests::fixture(w, h, 0);
+    let frame = planar(&pa, w, h, [w; 3]);
+    let spec = FrameSpec::from_frame(&frame);
+
+    for single_resolution in [false, true] {
+        let metric = MargarineMetric {
+            config: RdoConfig {
+                single_resolution,
+                ..RdoConfig::default()
+            },
+        };
+        let pplan = metric
+            .plan_prepare(&ResourceQuery::new(spec.clone()))
+            .unwrap();
+        if cfg!(feature = "rayon") {
+            assert!(pplan.context_init().host().estimate_bytes().unwrap() > 0);
+        } else {
+            assert_eq!(pplan.context_init(), MemoryFootprint::ZERO);
+        }
+        let prep = metric.warm_reference(&frame, EvalOpts::new()).unwrap();
+        let expected_ret =
+            (prep.reference.memory_bytes() - core::mem::size_of::<MargarineRef>()) as u64;
+        assert_eq!(pplan.retained().host(), MemoryAmount::Exact(expected_ret));
+        assert!(pplan.prepare_peak().host().estimate_bytes().unwrap() >= expected_ret);
+
+        let rplan = prep
+            .plan_region(
+                PixelRect::new(0, 0, 8, 8),
+                &ResourceQuery::new(spec.clone()),
+            )
+            .unwrap();
+        assert_eq!(rplan.retained().host(), MemoryAmount::ZERO);
+        assert_eq!(rplan.prepare_peak().host(), MemoryAmount::ZERO);
+
+        let own = prep
+            .plan_eval(
+                &ResourceQuery::new(spec.clone())
+                    .with_map("diffmap")
+                    .with_delivery(OutputDelivery::Owned),
+            )
+            .unwrap();
+        let expected_map_out = (w * h * 4 + core::mem::size_of::<helpers::MapData>()) as u64;
+        assert_eq!(own.output().host(), MemoryAmount::Exact(expected_map_out));
+
+        let lend = prep
+            .plan_eval(
+                &ResourceQuery::new(spec.clone())
+                    .with_map("diffmap")
+                    .with_delivery(OutputDelivery::Lending),
+            )
+            .unwrap();
+        assert_eq!(lend.output().host(), MemoryAmount::ZERO);
+    }
+
+    // 8x8 region on a dual-scale parent inherits parent half-scale, so its
+    // WarmRegionEvaluate plan strictly exceeds an 8x8 region on a single-scale parent.
+    let dual_parent = MargarineMetric::default()
+        .warm_reference(&frame, EvalOpts::new())
+        .unwrap();
+    let single_parent = MargarineMetric {
+        config: RdoConfig {
+            single_resolution: true,
+            ..RdoConfig::default()
+        },
+    }
+    .warm_reference(&frame, EvalOpts::new())
+    .unwrap();
+    let reg_spec = spec.with_size(8, 8);
+    let dual_reg = dual_parent
+        .warm_region(PixelRect::new(0, 0, 8, 8), EvalOpts::new())
+        .unwrap();
+    let single_reg = single_parent
+        .warm_region(PixelRect::new(0, 0, 8, 8), EvalOpts::new())
+        .unwrap();
+    let dual_est = dual_reg
+        .plan_eval(&ResourceQuery::new(reg_spec.clone()))
+        .unwrap()
+        .eval_scratch()
+        .host()
+        .estimate_bytes()
+        .unwrap();
+    let single_est = single_reg
+        .plan_eval(&ResourceQuery::new(reg_spec))
+        .unwrap()
+        .eval_scratch()
+        .host()
+        .estimate_bytes()
+        .unwrap();
+    assert!(dual_est > single_est);
+}
+
+#[test]
+fn margarine_declares_perceptual_distance_and_density_map_semantics() {
+    let m = MargarineMetric::default();
+    let scores = m.score_specs();
+    assert_eq!(scores.len(), 5);
+    let expected = [
+        ("max", SpatialPooling::Max),
+        ("p1", SpatialPooling::Mean),
+        ("p2", SpatialPooling::Lp(2)),
+        ("p3", SpatialPooling::Lp(3)),
+        ("p6", SpatialPooling::Lp(6)),
+    ];
+    for (spec, (key, pooling)) in scores.iter().zip(expected) {
+        assert_eq!(spec.key(), key);
+        assert_eq!(spec.direction(), Direction::Lower);
+        assert_eq!(spec.perfect(), Some(0.0));
+        assert_eq!(spec.scale(), ScoreScale::PerceptualDistance);
+        assert_eq!(spec.spatial_pooling(), pooling);
+    }
+
+    let maps = m.map_specs();
+    assert_eq!(maps.len(), 1);
+    assert_eq!(maps[0].key(), "diffmap");
+    assert_eq!(maps[0].direction(), Direction::Lower);
+    assert_eq!(maps[0].perfect(), Some(0.0));
+    assert_eq!(maps[0].scale(), ScoreScale::PerceptualDistance);
+    assert_eq!(maps[0].map_normalization(), MapNormalization::Density);
+    assert_eq!(maps[0].spatial_pooling(), SpatialPooling::Max);
+    assert_eq!(m.primary_map_key(), Some("diffmap"));
+    assert_eq!(m.min_size(), Some((8, 8)));
+
+    let (w, h) = (32usize, 32usize);
+    let (_, pa) = crate::rdo::tests::fixture(w, h, 0);
+    let (_, pb) = crate::rdo::tests::fixture(w, h, 1);
+    let ref_v = planar(&pa, w, h, [w; 3]);
+    let cand_v = planar(&pb, w, h, [w; 3]);
+
+    let mut prepared = api::prepare_reference(&m, &ref_v, EvalOpts::new()).unwrap();
+    assert_eq!(prepared.score_specs(), scores);
+    assert_eq!(prepared.map_specs(), maps);
+
+    let reg = prepared
+        .prepare_region(PixelRect::new(0, 0, 16, 16), EvalOpts::new())
+        .unwrap();
+    assert_eq!(reg.score_specs(), scores);
+    assert_eq!(reg.map_specs(), maps);
+
+    let eval = prepared
+        .score(&cand_v, EvalOpts::new().with_map("diffmap"))
+        .unwrap();
+    let max_score = eval.score("max").unwrap().value;
+    let map = eval.map("diffmap").expect("diffmap");
+    let full = PixelRect::new(0, 0, w as u32, h as u32);
+    let max_density = map.max_rect_density(full).unwrap();
+    assert!(
+        (max_density - max_score).abs() <= 1e-6 * max_score.abs().max(1.0),
+        "Density max_rect_density {max_density} vs max score {max_score}"
+    );
 }

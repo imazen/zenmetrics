@@ -2330,6 +2330,18 @@ impl Orchestrator {
     /// task data) are converted into a synthetic `TaskResult` carrying
     /// `Err(OrchestratorError::...)` so the iterator length always
     /// matches the input count.
+    ///
+    /// # Resource accounting boundary
+    ///
+    /// Because `run_all` eagerly collects all tasks into a `Vec<Task>` before
+    /// sorting and dispatching, caller-owned input frames across the queued
+    /// batch reside in host memory simultaneously. When combining this queue
+    /// with metric `zenpsy_api::ResourcePlan`s (which deliberately exclude
+    /// caller-owned input slabs to avoid double counting), add the queued
+    /// input bytes (`FrameSpec::uncompressed_bytes`) on top of the metric
+    /// plans, and apply box-level admission policies (including any empty-box
+    /// progress exception for a single oversized task) in the scheduler rather
+    /// than inside metric implementations.
     pub fn run_all<I>(&mut self, tasks: I) -> RunAllIter<'_>
     where
         I: IntoIterator<Item = Task>,

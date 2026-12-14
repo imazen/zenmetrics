@@ -8,13 +8,32 @@ use zenpsy_api::{self as api, helpers, *};
 
 const FAMILY: &str = "margarine";
 static SPECS: [ScoreSpec; 5] = [
-    ScoreSpec::new("max", Direction::Lower).with_perfect(0.0),
-    ScoreSpec::new("p1", Direction::Lower).with_perfect(0.0),
-    ScoreSpec::new("p2", Direction::Lower).with_perfect(0.0),
-    ScoreSpec::new("p3", Direction::Lower).with_perfect(0.0),
-    ScoreSpec::new("p6", Direction::Lower).with_perfect(0.0),
+    ScoreSpec::new("max", Direction::Lower)
+        .with_perfect(0.0)
+        .with_scale(ScoreScale::PerceptualDistance)
+        .with_spatial_pooling(SpatialPooling::Max),
+    ScoreSpec::new("p1", Direction::Lower)
+        .with_perfect(0.0)
+        .with_scale(ScoreScale::PerceptualDistance)
+        .with_spatial_pooling(SpatialPooling::Mean),
+    ScoreSpec::new("p2", Direction::Lower)
+        .with_perfect(0.0)
+        .with_scale(ScoreScale::PerceptualDistance)
+        .with_spatial_pooling(SpatialPooling::Lp(2)),
+    ScoreSpec::new("p3", Direction::Lower)
+        .with_perfect(0.0)
+        .with_scale(ScoreScale::PerceptualDistance)
+        .with_spatial_pooling(SpatialPooling::Lp(3)),
+    ScoreSpec::new("p6", Direction::Lower)
+        .with_perfect(0.0)
+        .with_scale(ScoreScale::PerceptualDistance)
+        .with_spatial_pooling(SpatialPooling::Lp(6)),
 ];
-static MAP_SPECS: [ScoreSpec; 1] = [ScoreSpec::new("diffmap", Direction::Lower).with_perfect(0.0)];
+static MAP_SPECS: [ScoreSpec; 1] = [ScoreSpec::new("diffmap", Direction::Lower)
+    .with_perfect(0.0)
+    .with_scale(ScoreScale::PerceptualDistance)
+    .with_map_normalization(MapNormalization::Density)
+    .with_spatial_pooling(SpatialPooling::Max)];
 fn native(e: RdoError) -> whereat::At<MetricError> {
     let kind = match e {
         RdoError::Resource(_) => ErrorKind::Resource,
@@ -137,19 +156,297 @@ fn with_input_inner<T>(
     o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
     f(JxlInput::jxlrgb(view))
 }
+const MIN_DIM: (u32, u32) = (8, 8);
+
+#[inline]
+fn tag_family(e: whereat::At<MetricError>) -> whereat::At<MetricError> {
+    helpers::context(e, FAMILY)
+}
+
+#[inline]
+fn check_dims(w: u32, h: u32, query: &ResourceQuery<'_>) -> MetricResult<u64> {
+    if w == 0 || h == 0 {
+        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+    }
+    if w < MIN_DIM.0 || h < MIN_DIM.1 {
+        return fail(MetricError::new(ErrorKind::TooSmall).with_metric(FAMILY));
+    }
+    crate::rdo::plan::check_geometry(w as usize, h as usize).map_err(native)?;
+    let px = u64::from(w)
+        .checked_mul(u64::from(h))
+        .ok_or_else(|| whereat::at(MetricError::new(ErrorKind::Resource).with_metric(FAMILY)))?;
+    if query.max_pixels().is_some_and(|cap| px > cap) {
+        return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+    }
+    Ok(px)
+}
+
+#[inline]
+fn check_map_request(req: MapRequest<'_>) -> MetricResult<bool> {
+    match req {
+        MapRequest::None => Ok(false),
+        MapRequest::Named("") => {
+            fail(MetricError::new(ErrorKind::InvalidConfig).with_metric(FAMILY))
+        }
+        MapRequest::Native | MapRequest::Named("diffmap") => Ok(true),
+        _ => fail(MetricError::new(ErrorKind::NoMap).with_metric(FAMILY)),
+    }
+}
+
+/// Exact `(copy_peak_bytes, live_during_call_bytes)` allocated by `with_input_inner`
+/// for `spec` of dimensions `(w, h)`.
+#[inline]
+fn unpack_bytes(spec: &FrameSpec, w: u64, h: u64) -> (u64, u64) {
+    let px = w.saturating_mul(h);
+    if spec.is_linear_srgb_f32_planar() && spec.storage() != StorageKind::Banded {
+        return (0, 0);
+    }
+    let planes_live = 12u64.saturating_mul(px);
+    let extracted = match spec.layout() {
+        FrameLayoutSpec::Packed(fmt) if fmt.layout() == api::zenpixels::SampleLayout::RGB8 => {
+            3u64.saturating_mul(px)
+        }
+        _ => 12u64.saturating_mul(px),
+    };
+    (planes_live.saturating_add(extracted), planes_live)
+}
+
+#[inline]
+const fn owned_assessment_score_bytes() -> u64 {
+    // values: Vec<f64> (5 * 8) coexists briefly with Assessment::scores: Vec<(ScoreSpec, f64)>
+    (SPECS.len() as u64).saturating_mul(
+        (core::mem::size_of::<f64>() + core::mem::size_of::<(ScoreSpec, f64)>()) as u64,
+    )
+}
+
+#[inline]
+const fn owned_map_output_bytes(px: u64, want_map: bool, delivery: OutputDelivery) -> u64 {
+    if want_map && matches!(delivery, OutputDelivery::Owned) {
+        px.saturating_mul(core::mem::size_of::<f32>() as u64)
+            .saturating_add(core::mem::size_of::<helpers::MapData>() as u64)
+    } else {
+        0
+    }
+}
+
+#[inline]
+const fn wall_ms(px: u64, ns_per_px: u32) -> u64 {
+    let ms = (px as u128)
+        .saturating_mul(ns_per_px as u128)
+        .div_ceil(1_000_000);
+    if ms == 0 {
+        1
+    } else if ms > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        ms as u64
+    }
+}
+
+#[inline]
+fn check_threads(query: &ResourceQuery<'_>) -> MetricResult<(bool, bool, u16)> {
+    if cfg!(feature = "rayon") {
+        if query.max_threads().is_some() {
+            return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY));
+        }
+        let avail = std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get);
+        Ok((avail > 1, true, 2))
+    } else {
+        Ok((false, false, 1))
+    }
+}
+
+#[inline]
+const fn rayon_context_init() -> MemoryFootprint {
+    if cfg!(feature = "rayon") {
+        MemoryFootprint::host_only(MemoryAmount::bounded(212_992, 385_024))
+    } else {
+        MemoryFootprint::ZERO
+    }
+}
+
+fn plan_margarine(
+    config: RdoConfig,
+    op: OperationKind,
+    query: &ResourceQuery<'_>,
+    bound_size: Option<(u32, u32)>,
+    parent_has_half: Option<bool>,
+) -> MetricResult<ResourcePlan> {
+    match op {
+        OperationKind::Evaluate => {
+            validate_standard_rgb_spec(query.reference(), MIN_DIM).map_err(tag_family)?;
+            validate_standard_rgb_spec(query.effective_candidate(), MIN_DIM).map_err(tag_family)?;
+        }
+        OperationKind::PrepareReference => {
+            validate_standard_rgb_spec(query.reference(), MIN_DIM).map_err(tag_family)?;
+        }
+        OperationKind::WarmEvaluate | OperationKind::WarmRegionEvaluate { .. } => {
+            validate_standard_rgb_spec(query.effective_candidate(), MIN_DIM).map_err(tag_family)?;
+        }
+        OperationKind::PrepareRegion { .. } => {}
+        _ => return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY)),
+    }
+
+    let want_map = check_map_request(query.map_request())?;
+    let (est_par, bnd_par, max_scaling) = check_threads(query)?;
+    let lanes = query.concurrency().get().min(u32::MAX as usize) as u32;
+    let ctx = rayon_context_init();
+    let (prep_ns, eval_ns) = if config.single_resolution {
+        (27, 52)
+    } else {
+        (33, 67)
+    };
+    let score_bytes = owned_assessment_score_bytes();
+
+    match op {
+        OperationKind::PrepareRegion { region } => {
+            let (pw, ph) = bound_size.unwrap_or_else(|| query.reference().size());
+            let _ = check_dims(region.width, region.height, query)?;
+            if region.x.checked_add(region.width).is_none_or(|e| e > pw)
+                || region.y.checked_add(region.height).is_none_or(|e| e > ph)
+            {
+                return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+            }
+            Ok(ResourcePlan::modeled(op))
+        }
+        OperationKind::PrepareReference => {
+            let r = query.reference();
+            let px = check_dims(r.width(), r.height(), query)?;
+            let (w, h) = (r.width() as usize, r.height() as usize);
+            let ret = crate::rdo::plan::ref_retained_bytes(w, h, config.single_resolution);
+            let inner = crate::rdo::plan::ref_prepare_peak_bytes(w, h, config.single_resolution);
+            let (ucopy, ulive) = unpack_bytes(r, u64::from(r.width()), u64::from(r.height()));
+            let prep = ucopy.max(ulive.saturating_add(inner)).max(ret);
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(ctx)
+                .with_prepare_peak(MemoryFootprint::host_only(MemoryAmount::Exact(prep)))
+                .with_retained(MemoryFootprint::host_only(MemoryAmount::Exact(ret)))
+                .with_max_scaling_threads(max_scaling)
+                .with_wall_ms(wall_ms(px, prep_ns)))
+        }
+        OperationKind::WarmEvaluate | OperationKind::WarmRegionEvaluate { .. } => {
+            let c = query.effective_candidate();
+            let px = check_dims(c.width(), c.height(), query)?;
+            if bound_size.is_some_and(|bs| bs != c.size()) {
+                return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+            }
+            let (w, h) = (c.width() as usize, c.height() as usize);
+            let has_half = parent_has_half.unwrap_or_else(|| {
+                crate::rdo::plan::has_half_scale(w, h, config.single_resolution)
+            });
+            // PreparedMargarine / MargarineRegion inherit default `with_evaluation`, which
+            // builds Assessment + optional map internally even on Lending delivery.
+            let is_owned = matches!(query.delivery(), OutputDelivery::Owned);
+            let include_map_in_scratch = want_map && !is_owned;
+            let map_vec_extra = if include_map_in_scratch {
+                core::mem::size_of::<helpers::MapData>() as u64
+            } else {
+                0
+            };
+            let (ucopy, ulive) = unpack_bytes(c, u64::from(c.width()), u64::from(c.height()));
+            let (est_core, bnd_core) = crate::rdo::plan::compare_peak_bytes(
+                w,
+                h,
+                has_half,
+                include_map_in_scratch,
+                est_par,
+                bnd_par,
+            );
+            // `assessment(result)` allocates after `compare_rows` drops its streams,
+            // so its tiny score-vector overhead only dominates on the smallest inputs.
+            let est_inner = est_core.max(score_bytes.saturating_add(map_vec_extra));
+            let bnd_inner = bnd_core.max(score_bytes.saturating_add(map_vec_extra));
+            let est = ucopy.max(ulive.saturating_add(est_inner));
+            let bnd_slack = if bnd_par { 2048 } else { 0 };
+            let bnd = ucopy
+                .max(ulive.saturating_add(bnd_inner))
+                .saturating_add(bnd_slack);
+            let eval_amt = if est == bnd {
+                MemoryAmount::Exact(est)
+            } else {
+                MemoryAmount::bounded(est, bnd)
+            };
+            let out_bytes = owned_map_output_bytes(px, want_map, query.delivery());
+            Ok(ResourcePlan::modeled(op)
+                .with_eval_scratch(MemoryFootprint::host_only(eval_amt))
+                .with_output(MemoryFootprint::host_only(MemoryAmount::Exact(out_bytes)))
+                .with_concurrency(lanes)
+                .with_max_scaling_threads(max_scaling)
+                .with_wall_ms(wall_ms(px, eval_ns)))
+        }
+        OperationKind::Evaluate => {
+            let (r, c) = (query.reference(), query.effective_candidate());
+            let px = check_dims(r.width(), r.height(), query)?;
+            if r.size() != c.size() {
+                return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+            }
+            let (w, h) = (r.width() as usize, r.height() as usize);
+            let has_half = crate::rdo::plan::has_half_scale(w, h, config.single_resolution);
+            let ret = crate::rdo::plan::ref_retained_bytes(w, h, config.single_resolution);
+            let prep_inner =
+                crate::rdo::plan::ref_prepare_peak_bytes(w, h, config.single_resolution);
+            let (r_ucopy, r_ulive) = unpack_bytes(r, u64::from(r.width()), u64::from(r.height()));
+            let prep = r_ucopy.max(r_ulive.saturating_add(prep_inner)).max(ret);
+
+            let is_owned = matches!(query.delivery(), OutputDelivery::Owned);
+            let include_map_in_scratch = want_map && !is_owned;
+            let map_vec_extra = if include_map_in_scratch {
+                core::mem::size_of::<helpers::MapData>() as u64
+            } else {
+                0
+            };
+            let (c_ucopy, c_ulive) = unpack_bytes(c, u64::from(c.width()), u64::from(c.height()));
+            let (eval_est_core, eval_bnd_core) = crate::rdo::plan::compare_peak_bytes(
+                w,
+                h,
+                has_half,
+                include_map_in_scratch,
+                est_par,
+                bnd_par,
+            );
+            let eval_est_inner = eval_est_core.max(score_bytes.saturating_add(map_vec_extra));
+            let eval_bnd_inner = eval_bnd_core.max(score_bytes.saturating_add(map_vec_extra));
+            let eval_est = c_ucopy.max(c_ulive.saturating_add(eval_est_inner));
+            let bnd_slack = if bnd_par { 2048 } else { 0 };
+            let eval_bnd = c_ucopy
+                .max(c_ulive.saturating_add(eval_bnd_inner))
+                .saturating_add(bnd_slack);
+
+            let cold_est = prep.max(ret.saturating_add(eval_est));
+            let cold_bnd = prep.max(ret.saturating_add(eval_bnd));
+            let cold_amt = if cold_est == cold_bnd {
+                MemoryAmount::Exact(cold_est)
+            } else {
+                MemoryAmount::bounded(cold_est, cold_bnd)
+            };
+            let out_bytes = owned_map_output_bytes(px, want_map, query.delivery());
+            Ok(ResourcePlan::modeled(op)
+                .with_context_init(ctx)
+                .with_eval_scratch(MemoryFootprint::host_only(cold_amt))
+                .with_output(MemoryFootprint::host_only(MemoryAmount::Exact(out_bytes)))
+                .with_concurrency(lanes)
+                .with_max_scaling_threads(max_scaling)
+                .with_wall_ms(wall_ms(px, prep_ns + eval_ns)))
+        }
+        _ => unreachable!(),
+    }
+}
+
 /// Configured exact Margarine JXL-RDO factory; preparation borrows `&self`.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct MargarineMetric {
     pub config: RdoConfig,
 }
 /// Owned cache with candidate scratch independent of the factory/input.
 pub struct PreparedMargarine {
     reference: MargarineRef,
+    config: RdoConfig,
     scratch: MargarineScratch,
 }
 /// Actual borrowing parent-cache region. No source crop pixels are accepted.
 pub struct MargarineRegion<'a> {
     parent: &'a MargarineRef,
+    config: RdoConfig,
     rect: Rect,
     scratch: MargarineScratch,
 }
@@ -173,6 +470,9 @@ impl Metric for MargarineMetric {
     }
     fn min_size(&self) -> Option<(u32, u32)> {
         Some((8, 8))
+    }
+    fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        plan_margarine(self.config, OperationKind::Evaluate, query, None, None)
     }
     fn evaluate(
         &mut self,
@@ -211,6 +511,15 @@ impl PrepareReference for MargarineMetric {
             ReferenceMemory::new((n + core::mem::size_of::<PreparedMargarine>()) as u64, None)
         })
     }
+    fn plan_prepare(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        plan_margarine(
+            self.config,
+            OperationKind::PrepareReference,
+            query,
+            None,
+            None,
+        )
+    }
     fn warm_reference(&self, a: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Prepared> {
         with_input(a, o, |input| {
             let reference =
@@ -218,6 +527,7 @@ impl PrepareReference for MargarineMetric {
             o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
             Ok(PreparedMargarine {
                 reference,
+                config: self.config,
                 scratch: MargarineScratch::default(),
             })
         })
@@ -225,11 +535,27 @@ impl PrepareReference for MargarineMetric {
 }
 impl WarmReference for PreparedMargarine {
     type Output = helpers::Assessment;
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SPECS
+    }
+    fn map_specs(&self) -> &[ScoreSpec] {
+        &MAP_SPECS
+    }
     fn is_deterministic(&self) -> bool {
         true
     }
     fn release_scratch(&mut self) {
         self.scratch.release();
+    }
+    fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let (w, h) = self.reference.size();
+        plan_margarine(
+            self.config,
+            OperationKind::WarmEvaluate,
+            query,
+            Some((w as u32, h as u32)),
+            Some(self.reference.has_half()),
+        )
     }
     fn evaluate(&mut self, b: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
         with_input(b, o, |input| {
@@ -270,6 +596,18 @@ impl PrepareRegion for PreparedMargarine {
             None,
         ))
     }
+    fn plan_region(&self, p: PixelRect, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let (pw, ph) = self.reference.size();
+        let plan = plan_margarine(
+            self.config,
+            OperationKind::PrepareRegion { region: p },
+            query,
+            Some((pw as u32, ph as u32)),
+            Some(self.reference.has_half()),
+        )?;
+        self.reference.validate_region(rect(p)).map_err(native)?;
+        Ok(plan)
+    }
     fn warm_region<'a>(&'a self, p: PixelRect, o: EvalOpts<'_>) -> MetricResult<Self::Region<'a>> {
         controls(o)?;
         let r = rect(p);
@@ -284,6 +622,7 @@ impl PrepareRegion for PreparedMargarine {
         }
         Ok(MargarineRegion {
             parent: &self.reference,
+            config: self.config,
             rect: r,
             scratch: MargarineScratch::default(),
         })
@@ -291,11 +630,32 @@ impl PrepareRegion for PreparedMargarine {
 }
 impl WarmReference for MargarineRegion<'_> {
     type Output = helpers::Assessment;
+    fn score_specs(&self) -> &[ScoreSpec] {
+        &SPECS
+    }
+    fn map_specs(&self) -> &[ScoreSpec] {
+        &MAP_SPECS
+    }
     fn is_deterministic(&self) -> bool {
         true
     }
     fn release_scratch(&mut self) {
         self.scratch.release();
+    }
+    fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
+        let region = PixelRect::new(
+            self.rect.x as u32,
+            self.rect.y as u32,
+            self.rect.width as u32,
+            self.rect.height as u32,
+        );
+        plan_margarine(
+            self.config,
+            OperationKind::WarmRegionEvaluate { region },
+            query,
+            Some((self.rect.width as u32, self.rect.height as u32)),
+            Some(self.parent.has_half()),
+        )
     }
     fn evaluate(&mut self, b: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
         with_input(b, o, |input| {

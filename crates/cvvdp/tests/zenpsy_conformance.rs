@@ -10,7 +10,9 @@ use zenpsy_api::{
     PatchDecision, PatchSession, WarmReference, fail, prepare_reference,
 };
 use zenpsy_testkit::{
-    MetricProfile, assert_conformance, check_metric, check_prepared, check_prepared_erased,
+    MetricProfile, assert_conformance, check_erased_resource_plan, check_map_semantics,
+    check_metric, check_patch_resource_plan, check_prepared, check_prepared_erased,
+    check_prepared_resource_plan, check_resource_plan,
 };
 
 fn mk_frame(buf: &[Vec<f32>; 3], w: u32, h: u32) -> FrameView<'_> {
@@ -146,8 +148,32 @@ fn cvvdp_passes_zenpsy_testkit_and_patch_session_conformance() {
             &Erased::new(Cvvdp::new(preset)).enable_sync().enable_patch(),
             &profile,
         ));
+        assert_conformance(check_resource_plan(&m, &profile));
+        assert_conformance(check_prepared_resource_plan(&m, &profile));
+        assert_conformance(check_patch_resource_plan(&m, &profile));
+        assert_conformance(check_erased_resource_plan(
+            &Erased::new(Cvvdp::new(preset)),
+            &profile,
+        ));
         check_patch_fixture(preset);
     }
+
+    // Spatial adapter (supports "diffmap"; refuses max_threads under feature = "parallel").
+    let spatial_profile = MetricProfile::new()
+        .with_min_size((8, 8))
+        .with_sample_size((64, 64))
+        .with_primary_map(Some(MAP_KEY))
+        .with_scalar_keys(&[SCORE_KEY])
+        .with_max_threads(Some(!cfg!(feature = "parallel")))
+        .with_deterministic(true);
+    let mut spatial = CvvdpSpatial::default();
+    assert_conformance(check_map_semantics(&mut spatial, &spatial_profile));
+    assert_conformance(check_resource_plan(&spatial, &spatial_profile));
+    assert_conformance(check_prepared_resource_plan(&spatial, &spatial_profile));
+    assert_conformance(check_erased_resource_plan(
+        &Erased::new(spatial),
+        &spatial_profile,
+    ));
 }
 
 // The shared fixture's small sample changes can produce JOD 10 even for
@@ -554,5 +580,161 @@ fn spatial_adapter_independent_strides_and_lending_allocate_zero() {
         inc_alloc.count_total, 0,
         "PreparedCvvdp independent-stride evaluation allocated {:?}",
         inc_alloc
+    );
+}
+
+#[test]
+fn closed_form_resource_plans_exact_retained_and_context_init() {
+    use zenpsy_api::{
+        FrameSpec, MemoryAmount, MemoryFootprint, Metric, OutputDelivery, PrepareReference,
+        ResourceQuery, plan_prepare,
+    };
+
+    let (w, h) = (128u32, 96u32);
+    let buf: [Vec<f32>; 3] = core::array::from_fn(|_| vec![0.25f32; (w * h) as usize]);
+    let frame = mk_frame(&buf, w, h);
+    let spec = FrameSpec::from_frame(&frame);
+
+    // Incremental Cvvdp: always serial, zero context_init, exact retained/prepare/eval/patch.
+    let inc = Cvvdp::new(DisplayPreset::Standard4k);
+    let inc_prep = plan_prepare(&inc, &ResourceQuery::new(spec.clone())).unwrap();
+    assert_eq!(inc_prep.context_init(), MemoryFootprint::ZERO);
+    let inc_ret = match inc_prep.retained().host() {
+        MemoryAmount::Exact(b) => b,
+        other => panic!("expected exact retained, got {other:?}"),
+    };
+    assert_eq!(
+        inc.reference_memory(w, h).unwrap().persistent_bytes,
+        inc_ret
+    );
+    assert!(inc_prep.prepare_peak().host().estimate_bytes().unwrap() >= inc_ret);
+    let prepared = prepare_reference(&inc, &frame, EvalOpts::new()).unwrap();
+    let splan = prepared
+        .plan_patch_session(&ResourceQuery::new(spec.clone()))
+        .unwrap();
+    assert!(matches!(splan.retained().host(), MemoryAmount::Exact(_)));
+    let session = prepared
+        .prepare_patch_session(&frame, EvalOpts::new())
+        .unwrap();
+    let rect = PixelRect::new(8, 8, 16, 16);
+    let pplan = session
+        .plan_patch(
+            rect,
+            &ResourceQuery::new(spec.clone().with_size(rect.width, rect.height)),
+        )
+        .unwrap();
+    assert!(matches!(
+        pplan.eval_scratch().host(),
+        MemoryAmount::Exact(_)
+    ));
+
+    // Spatial CvvdpSpatial: exact retained, feature-gated context_init, exact owned map output.
+    let spatial = CvvdpSpatial::new(DisplayPreset::Standard4k);
+    let sp_prep = plan_prepare(&spatial, &ResourceQuery::new(spec.clone())).unwrap();
+    if cfg!(feature = "parallel") {
+        assert!(sp_prep.context_init().host().estimate_bytes().unwrap() > 0);
+    } else {
+        assert_eq!(sp_prep.context_init(), MemoryFootprint::ZERO);
+    }
+    assert!(matches!(sp_prep.retained().host(), MemoryAmount::Exact(_)));
+
+    let sp_own = spatial
+        .plan_resources(
+            &ResourceQuery::new(spec.clone())
+                .with_map(MAP_KEY)
+                .with_delivery(OutputDelivery::Owned),
+        )
+        .unwrap();
+    let expected_map_out = u64::from(w) * u64::from(h) * 4
+        + core::mem::size_of::<zenpsy_api::helpers::MapData>() as u64;
+    assert_eq!(
+        sp_own.output().host(),
+        MemoryAmount::Exact(expected_map_out)
+    );
+    let sp_lend = spatial
+        .plan_resources(
+            &ResourceQuery::new(spec)
+                .with_map(MAP_KEY)
+                .with_delivery(OutputDelivery::Lending),
+        )
+        .unwrap();
+    assert_eq!(sp_lend.output().host(), MemoryAmount::ZERO);
+}
+
+#[test]
+fn cvvdp_declares_score_scale_and_density_map_semantics() {
+    use zenpsy_api::{Direction, MapNormalization, Metric, ScoreScale, SpatialPooling};
+
+    let inc = Cvvdp::new(DisplayPreset::Standard4k);
+    let inc_scores = inc.score_specs();
+    assert_eq!(inc_scores.len(), 2);
+    assert_eq!(inc_scores[0].key(), SCORE_KEY);
+    assert_eq!(inc_scores[0].direction(), Direction::Higher);
+    assert_eq!(inc_scores[0].perfect(), Some(10.0));
+    assert_eq!(inc_scores[0].scale(), ScoreScale::Psychophysical);
+    assert_eq!(inc_scores[1].key(), DISTORTION_KEY);
+    assert_eq!(inc_scores[1].direction(), Direction::Lower);
+    assert_eq!(inc_scores[1].perfect(), Some(0.0));
+    assert_eq!(inc_scores[1].scale(), ScoreScale::LinearEnergy);
+    assert_eq!(inc_scores[1].spatial_pooling(), SpatialPooling::Lp(2));
+    assert!(inc.map_specs().is_empty());
+    assert_eq!(inc.min_size(), Some((8, 8)));
+
+    let sp = CvvdpSpatial::new(DisplayPreset::Standard4k);
+    let sp_scores = sp.score_specs();
+    assert_eq!(sp_scores.len(), 1);
+    assert_eq!(sp_scores[0].key(), SCORE_KEY);
+    assert_eq!(sp_scores[0].scale(), ScoreScale::Psychophysical);
+    let sp_maps = sp.map_specs();
+    assert_eq!(sp_maps.len(), 1);
+    assert_eq!(sp_maps[0].key(), MAP_KEY);
+    assert_eq!(sp_maps[0].scale(), ScoreScale::LinearEnergy);
+    assert_eq!(sp_maps[0].map_normalization(), MapNormalization::Density);
+    assert_eq!(sp_maps[0].spatial_pooling(), SpatialPooling::Lp(2));
+    assert_eq!(sp.primary_map_key(), Some(MAP_KEY));
+    assert_eq!(sp.min_size(), Some((8, 8)));
+
+    let (w, h) = (32u32, 32u32);
+    let n = (w * h) as usize;
+    let r_buf: [Vec<f32>; 3] = core::array::from_fn(|c| {
+        (0..n)
+            .map(|i| 0.1 + ((i * 19 + c * 37) % 251) as f32 / 300.0)
+            .collect()
+    });
+    let d_buf: [Vec<f32>; 3] = core::array::from_fn(|c| {
+        (0..n)
+            .map(|i| 0.1 + ((i * 31 + c * 53) % 251) as f32 / 300.0)
+            .collect()
+    });
+    let ref_v = mk_frame(&r_buf, w, h);
+    let cand_v = mk_frame(&d_buf, w, h);
+
+    let mut prep_inc = prepare_reference(&inc, &ref_v, EvalOpts::new()).unwrap();
+    assert_eq!(prep_inc.score_specs(), inc_scores);
+    assert!(prep_inc.map_specs().is_empty());
+    let inc_eval = prep_inc.score(&cand_v, EvalOpts::new()).unwrap();
+    let energy = inc_eval
+        .linear_energy_score()
+        .expect("cvvdp.distortion LinearEnergy scalar");
+    assert_eq!(energy.spec.key(), DISTORTION_KEY);
+
+    let mut prep_sp = prepare_reference(&sp, &ref_v, EvalOpts::new()).unwrap();
+    assert_eq!(prep_sp.score_specs(), sp_scores);
+    assert_eq!(prep_sp.map_specs(), sp_maps);
+    let sp_eval = prep_sp
+        .score(&cand_v, EvalOpts::new().with_map(MAP_KEY))
+        .unwrap();
+    let map = sp_eval.map(MAP_KEY).expect("diffmap");
+    let full = PixelRect::new(0, 0, w, h);
+    let mean_density = map.mean_rect_density(full).unwrap();
+    let raw_mean: f64 = (0..h)
+        .flat_map(|y| map.f32_row(y).unwrap().iter().copied())
+        .map(f64::from)
+        .sum::<f64>()
+        / (n as f64);
+    let rel = (mean_density - raw_mean).abs() / raw_mean.abs().max(1e-6);
+    assert!(
+        rel < 1e-6,
+        "Density full-frame mean_rect_density {mean_density} vs raw mean {raw_mean}"
     );
 }

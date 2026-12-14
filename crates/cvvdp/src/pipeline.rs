@@ -722,6 +722,11 @@ impl Cvvdp {
     }
 
     #[cfg(feature = "zenpsy")]
+    pub(crate) fn band_count(&self) -> usize {
+        self.freqs.len()
+    }
+
+    #[cfg(feature = "zenpsy")]
     pub(crate) fn release_candidate_scratch(&mut self) {
         self.scratch.release_candidate_scratch();
     }
