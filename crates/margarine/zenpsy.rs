@@ -57,6 +57,9 @@ fn pulse_error(error: crate::PulseError) -> whereat::At<MetricError> {
 }
 fn controls(o: EvalOpts<'_>) -> MetricResult<()> {
     o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
+    if o.skip_scores() && !o.diagnostics() {
+        return fail(MetricError::new(ErrorKind::InvalidConfig).with_metric(FAMILY));
+    }
     helpers::validate_map_request(o, ["diffmap"]).map_err(|e| helpers::context(e, FAMILY))?;
     // Every library fork evaluation runs on this calling thread. Optional Rayon
     // feature combinations must not silently violate a one-worker request.
@@ -66,16 +69,13 @@ fn controls(o: EvalOpts<'_>) -> MetricResult<()> {
     Ok(())
 }
 fn maps(o: EvalOpts<'_>) -> NativeMaps {
-    if o.diagnostics() {
+    if o.map_request().wants_key("diffmap") {
         NativeMaps::Diffmap
     } else {
         NativeMaps::None
     }
 }
-fn assessment(result: RdoEvaluation) -> MetricResult<helpers::Assessment> {
-    let n = result.norms;
-    let mut values = helpers::reserved(5)?;
-    values.extend([n.max, n.p1, n.p2, n.p3, n.p6]);
+fn assessment(result: RdoEvaluation, skip_scores: bool) -> MetricResult<helpers::Assessment> {
     let mut maps = helpers::reserved(usize::from(result.diffmap.is_some()))?;
     if let Some(map) = result.diffmap {
         maps.push(helpers::MapData::new(
@@ -86,6 +86,12 @@ fn assessment(result: RdoEvaluation) -> MetricResult<helpers::Assessment> {
             MapGrid::new(result.width as u32, result.height as u32)?,
         )?);
     }
+    if skip_scores {
+        return helpers::Assessment::from_maps(maps).map_err(|e| helpers::context(e, FAMILY));
+    }
+    let n = result.norms;
+    let mut values = helpers::reserved(5)?;
+    values.extend([n.max, n.p1, n.p2, n.p3, n.p6]);
     helpers::Assessment::new(&SPECS, values, maps).map_err(|e| helpers::context(e, FAMILY))
 }
 // Preserve independent native planar pitches; only unsupported packed layouts
@@ -188,7 +194,11 @@ fn check_map_request(req: MapRequest<'_>) -> MetricResult<bool> {
         MapRequest::Named("") => {
             fail(MetricError::new(ErrorKind::InvalidConfig).with_metric(FAMILY))
         }
+        MapRequest::NamedSet(ks) if ks.is_empty() || ks.iter().any(|k| k.is_empty()) => {
+            fail(MetricError::new(ErrorKind::InvalidConfig).with_metric(FAMILY))
+        }
         MapRequest::Native | MapRequest::Named("diffmap") => Ok(true),
+        MapRequest::NamedSet(ks) if ks.iter().all(|&k| k == "diffmap") => Ok(true),
         _ => fail(MetricError::new(ErrorKind::NoMap).with_metric(FAMILY)),
     }
 }
@@ -560,9 +570,11 @@ impl WarmReference for PreparedMargarine {
     fn evaluate(&mut self, b: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
         with_input(b, o, |input| {
             let (w, h) = self.reference.size();
+            let req_maps = maps(o);
+            let skip_scores = o.skip_scores() && req_maps == NativeMaps::Diffmap;
             let result = self
                 .reference
-                .compare_with_pulse(
+                .compare_with_pulse_mode(
                     Rect {
                         x: 0,
                         y: 0,
@@ -571,12 +583,13 @@ impl WarmReference for PreparedMargarine {
                     },
                     input,
                     &mut self.scratch,
-                    maps(o),
+                    req_maps,
+                    skip_scores,
                     o.pulse(),
                 )
                 .map_err(pulse_error)?;
             o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
-            assessment(result)
+            assessment(result, skip_scores)
         })
     }
 }
@@ -659,12 +672,21 @@ impl WarmReference for MargarineRegion<'_> {
     }
     fn evaluate(&mut self, b: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
         with_input(b, o, |input| {
+            let req_maps = maps(o);
+            let skip_scores = o.skip_scores() && req_maps == NativeMaps::Diffmap;
             let result = self
                 .parent
-                .compare_with_pulse(self.rect, input, &mut self.scratch, maps(o), o.pulse())
+                .compare_with_pulse_mode(
+                    self.rect,
+                    input,
+                    &mut self.scratch,
+                    req_maps,
+                    skip_scores,
+                    o.pulse(),
+                )
                 .map_err(pulse_error)?;
             o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
-            assessment(result)
+            assessment(result, skip_scores)
         })
     }
 }

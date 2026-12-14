@@ -642,6 +642,17 @@ impl MargarineRef {
         maps: MapRequest,
         pulse: &dyn Pulse,
     ) -> PulseResult<RdoEvaluation> {
+        self.compare_with_pulse_mode(r, candidate, scratch, maps, false, pulse)
+    }
+    pub(crate) fn compare_with_pulse_mode(
+        &self,
+        r: Rect,
+        candidate: JxlInput<'_>,
+        scratch: &mut MargarineScratch,
+        maps: MapRequest,
+        skip_scores: bool,
+        pulse: &dyn Pulse,
+    ) -> PulseResult<RdoEvaluation> {
         pulse.check()?;
         self.validate_region(r)?;
         if candidate.size() != (r.width, r.height) {
@@ -661,7 +672,7 @@ impl MargarineRef {
             };
         row_operation(pulse, "compare output rows", rows, |leaf| {
             let mut pace = Paced::new(leaf, 32);
-            let result = self.compare_rows(r, &candidate, scratch, maps, &mut pace);
+            let result = self.compare_rows(r, &candidate, scratch, maps, skip_scores, &mut pace);
             finish_rows(pace, result)
         })
     }
@@ -671,6 +682,7 @@ impl MargarineRef {
         input: &dyn row_psycho::RowSource,
         scratch: &mut MargarineScratch,
         maps: MapRequest,
+        skip_scores: bool,
         pace: &mut Paced<'_>,
     ) -> PulseResult<RdoEvaluation> {
         pace.check()?;
@@ -695,6 +707,7 @@ impl MargarineRef {
         } else {
             None
         };
+        let compute_scores = !(skip_scores && maps == MapRequest::Diffmap);
         let mut norms = Accumulator::default();
         let mut row = Vec::new();
         row.try_reserve_exact(r.width).map_err(RdoError::from)?;
@@ -710,14 +723,27 @@ impl MargarineRef {
             if row.iter().any(|v| !v.is_finite()) {
                 return Err(RdoError::InvalidInput("nonfinite metric output").into());
             }
-            norms.row(&row);
+            if compute_scores {
+                norms.row(&row);
+            }
             if let Some(map) = &mut map {
                 map.extend_from_slice(&row);
             }
             pace.step(1 + u64::from(half_stream.is_some() && y.is_multiple_of(2)))?;
         }
+        let norms = if compute_scores {
+            norms.finish(r.width * r.height)
+        } else {
+            Norms {
+                max: 0.0,
+                p1: 0.0,
+                p2: 0.0,
+                p3: 0.0,
+                p6: 0.0,
+            }
+        };
         Ok(RdoEvaluation {
-            norms: norms.finish(r.width * r.height),
+            norms,
             diffmap: map,
             width: r.width,
             height: r.height,
@@ -1007,8 +1033,10 @@ pub(crate) mod plan {
     pub(crate) fn ref_prepare_peak_bytes(w: usize, h: usize, single_resolution: bool) -> u64 {
         let full_peak = scale_prepare_peak(w, h);
         if has_half_scale(w, h, single_resolution) {
-            let full_ret = 12u64.saturating_mul(plane_bytes(w, h).saturating_add(arc_vec_overhead()));
-            let half_peak = full_ret.saturating_add(scale_prepare_peak(w.div_ceil(2), h.div_ceil(2)));
+            let full_ret =
+                12u64.saturating_mul(plane_bytes(w, h).saturating_add(arc_vec_overhead()));
+            let half_peak =
+                full_ret.saturating_add(scale_prepare_peak(w.div_ceil(2), h.div_ceil(2)));
             full_peak.max(half_peak)
         } else {
             full_peak
@@ -1043,7 +1071,10 @@ pub(crate) mod plan {
         }
 
         fn take(&mut self, needed_elems: usize) {
-            if let Some(pos) = self.bufs[..self.len].iter().position(|&c| c == needed_elems) {
+            if let Some(pos) = self.bufs[..self.len]
+                .iter()
+                .position(|&c| c == needed_elems)
+            {
                 self.len -= 1;
                 self.bufs[pos] = self.bufs[self.len];
             } else {
@@ -1078,7 +1109,8 @@ pub(crate) mod plan {
                     }
                 }
                 if elems > self.bufs[min_idx] {
-                    let evicted = (self.bufs[min_idx] as u64).saturating_mul(size_of::<f32>() as u64);
+                    let evicted =
+                        (self.bufs[min_idx] as u64).saturating_mul(size_of::<f32>() as u64);
                     self.bufs[min_idx] = elems;
                     self.live = self.live.saturating_sub(evicted);
                 } else {
@@ -1225,11 +1257,8 @@ pub(crate) mod plan {
                 .saturating_add((hw as u64).saturating_mul(f32_b));
         }
         if include_map_in_scratch {
-            fixed = fixed.saturating_add(
-                (ew as u64)
-                    .saturating_mul(eh as u64)
-                    .saturating_mul(f32_b),
-            );
+            fixed =
+                fixed.saturating_add((ew as u64).saturating_mul(eh as u64).saturating_mul(f32_b));
         }
 
         let sim = |par: bool, worst_eviction: bool| -> u64 {

@@ -738,3 +738,86 @@ fn cvvdp_declares_score_scale_and_density_map_semantics() {
         "Density full-frame mean_rect_density {mean_density} vs raw mean {raw_mean}"
     );
 }
+
+#[test]
+fn cvvdp_named_set_and_skip_scores_contracts() {
+    use zenpsy_api::{FrameSpec, Metric, MetricResult, ResourceQuery, plan_score};
+    fn bits(m: zenpsy_api::MapView<'_>) -> Vec<u32> {
+        (0..m.values.height())
+            .flat_map(|y| m.f32_row(y).unwrap().iter().copied())
+            .map(f32::to_bits)
+            .collect()
+    }
+    fn ek<T>(r: MetricResult<T>) -> ErrorKind {
+        r.err().unwrap().error().kind()
+    }
+    let mk = |a: usize, b: usize| -> [Vec<f32>; 3] {
+        core::array::from_fn(|c| {
+            (0..32 * 32)
+                .map(|i| 0.1 + ((i * a + c * b) % 251) as f32 / 300.0)
+                .collect()
+        })
+    };
+    let (r_buf, d_buf) = (mk(19, 37), mk(31, 53));
+    let (rf, cf) = (mk_frame(&r_buf, 32, 32), mk_frame(&d_buf, 32, 32));
+    let keys = [MAP_KEY];
+
+    let mut sp = CvvdpSpatial::default();
+    let base = sp
+        .evaluate(&rf, &cf, EvalOpts::new().with_map(MAP_KEY))
+        .unwrap();
+    let expected = bits(base.map(MAP_KEY).unwrap());
+    let ns = sp
+        .evaluate(&rf, &cf, EvalOpts::new().with_maps(&keys))
+        .unwrap();
+    assert_eq!(bits(ns.map(MAP_KEY).unwrap()), expected);
+    assert_eq!(
+        ns.primary_score().unwrap().value.to_bits(),
+        base.primary_score().unwrap().value.to_bits()
+    );
+
+    let mut warm = prepare_reference(&sp, &rf, EvalOpts::new()).unwrap();
+    for opts in [
+        EvalOpts::new().with_map_only(MAP_KEY),
+        EvalOpts::new().with_maps_only(&keys),
+        EvalOpts::new().with_native_map_only(),
+    ] {
+        let out = zenpsy_api::score(&mut sp, &rf, &cf, opts).unwrap();
+        assert_eq!(out.scores().count(), 0);
+        assert_eq!(bits(out.map(MAP_KEY).unwrap()), expected);
+        warm.with_evaluation(&cf, opts, &mut |e| {
+            let mut n = 0;
+            e.visit_scores(|_| n += 1);
+            assert_eq!(n, 0);
+            assert_eq!(bits(e.map(MAP_KEY).unwrap()), expected);
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    let spec = FrameSpec::from_frame(&rf);
+    let q = |ks| ResourceQuery::new(spec.clone()).with_maps(ks);
+    let p1 = plan_score(&sp, &ResourceQuery::new(spec.clone()).with_map(MAP_KEY)).unwrap();
+    assert_eq!(plan_score(&sp, &q(&keys)).unwrap().output(), p1.output());
+    assert_eq!(ek(plan_score(&sp, &q(&[]))), ErrorKind::InvalidConfig);
+    assert_eq!(
+        ek(plan_score(&sp, &q(&[MAP_KEY, "nope"]))),
+        ErrorKind::NoMap
+    );
+    assert_eq!(
+        ek(warm.evaluate(&cf, EvalOpts::new().with_skip_scores(true))),
+        ErrorKind::InvalidConfig
+    );
+
+    let mut inc = Cvvdp::default();
+    assert_eq!(ek(plan_score(&inc, &q(&keys))), ErrorKind::NoMap);
+    assert_eq!(ek(plan_score(&inc, &q(&[]))), ErrorKind::InvalidConfig);
+    assert_eq!(
+        ek(inc.evaluate(&rf, &cf, EvalOpts::new().with_maps(&keys))),
+        ErrorKind::NoMap
+    );
+    assert_eq!(
+        ek(inc.evaluate(&rf, &cf, EvalOpts::new().with_skip_scores(true))),
+        ErrorKind::InvalidConfig
+    );
+}
