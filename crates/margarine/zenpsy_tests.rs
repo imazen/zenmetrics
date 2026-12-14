@@ -141,7 +141,7 @@ fn adapter_regions_borrow_parent_and_match_native_region_scores() {
             .map_err(super::native)
     })
     .unwrap();
-    assert_eq!(values(&got), values(&assessment(native).unwrap()));
+    assert_eq!(values(&got), values(&assessment(native, false).unwrap()));
     assert_eq!(
         kind(parent.warm_region(PixelRect::new(1, 0, 17, 19), EvalOpts::new())),
         ErrorKind::InvalidInput
@@ -661,5 +661,79 @@ fn margarine_declares_perceptual_distance_and_density_map_semantics() {
     assert!(
         (max_density - max_score).abs() <= 1e-6 * max_score.abs().max(1.0),
         "Density max_rect_density {max_density} vs max score {max_score}"
+    );
+}
+
+#[test]
+fn margarine_named_set_and_skip_scores_preserve_bit_exact_diffmap() {
+    fn map_bits(e: &impl Evaluation) -> Vec<u32> {
+        let m = e.map("diffmap").unwrap();
+        (0..m.values.height())
+            .flat_map(|y| m.f32_row(y).unwrap().iter().copied())
+            .map(f32::to_bits)
+            .collect()
+    }
+    let (_, pa) = crate::rdo::tests::fixture(33, 25, 0);
+    let (_, pb) = crate::rdo::tests::fixture(33, 25, 1);
+    let (_, pc) = crate::rdo::tests::fixture(17, 15, 2);
+    let (rf, cf, rcf) = (
+        planar(&pa, 33, 25, [33; 3]),
+        planar(&pb, 33, 25, [33; 3]),
+        planar(&pc, 17, 15, [17; 3]),
+    );
+    let keys = ["diffmap"];
+    let mut m = MargarineMetric::default();
+    let base = m
+        .evaluate(&rf, &cf, EvalOpts::new().with_map("diffmap"))
+        .unwrap();
+    let expected = map_bits(&base);
+    let ns = m
+        .evaluate(&rf, &cf, EvalOpts::new().with_maps(&keys))
+        .unwrap();
+    assert_eq!(
+        (values(&ns), map_bits(&ns)),
+        (values(&base), expected.clone())
+    );
+
+    let mut warm = m.warm_reference(&rf, EvalOpts::new()).unwrap();
+    for opts in [
+        EvalOpts::new().with_map_only("diffmap"),
+        EvalOpts::new().with_maps_only(&keys),
+        EvalOpts::new().with_native_map_only(),
+    ] {
+        let out = api::score(&mut m, &rf, &cf, opts).unwrap();
+        let wout = warm.evaluate(&cf, opts).unwrap();
+        assert_eq!((out.scores().count(), wout.scores().count()), (0, 0));
+        assert_eq!(
+            (map_bits(&out), map_bits(&wout)),
+            (expected.clone(), expected.clone())
+        );
+    }
+    let mut reg = warm
+        .warm_region(PixelRect::new(2, 4, 17, 15), EvalOpts::new())
+        .unwrap();
+    let rb = reg
+        .evaluate(&rcf, EvalOpts::new().with_native_map())
+        .unwrap();
+    let rmo = reg
+        .evaluate(&rcf, EvalOpts::new().with_maps_only(&keys))
+        .unwrap();
+    assert_eq!(rmo.scores().count(), 0);
+    assert_eq!(map_bits(&rmo), map_bits(&rb));
+
+    let spec = FrameSpec::from_frame(&rf);
+    let q = |ks| ResourceQuery::new(spec.clone()).with_maps(ks);
+    let p1 = m
+        .plan_resources(&ResourceQuery::new(spec.clone()).with_map("diffmap"))
+        .unwrap();
+    assert_eq!(m.plan_resources(&q(&keys)).unwrap().output(), p1.output());
+    assert_eq!(kind(m.plan_resources(&q(&[]))), ErrorKind::InvalidConfig);
+    assert_eq!(
+        kind(m.plan_resources(&q(&["diffmap", "nope"]))),
+        ErrorKind::NoMap
+    );
+    assert_eq!(
+        kind(warm.evaluate(&cf, EvalOpts::new().with_skip_scores(true))),
+        ErrorKind::InvalidConfig
     );
 }

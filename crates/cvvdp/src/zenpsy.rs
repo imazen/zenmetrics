@@ -142,14 +142,16 @@ impl Evaluation for ScalarEval {
 
 /// Zero-allocation stack evaluation for spatial lending (`PreparedCvvdpSpatial::with_evaluation`).
 struct SpatialBorrowedEval<'a> {
-    jod: f64,
+    jod: Option<f64>,
     map: &'a [f32],
     size: (u32, u32),
 }
 
 impl Evaluation for SpatialBorrowedEval<'_> {
     fn scores(&self) -> impl Iterator<Item = Score<'_>> {
-        core::iter::once(Score::new(&SPATIAL_SCORES[0], self.jod))
+        self.jod
+            .into_iter()
+            .map(|jod| Score::new(&SPATIAL_SCORES[0], jod))
     }
 
     fn maps(&self) -> impl Iterator<Item = MapView<'_>> {
@@ -312,13 +314,10 @@ fn build_assessment(score: CvvdpScore) -> MetricResult<Assessment> {
 }
 
 fn reject_maps(opts: EvalOpts<'_>) -> MetricResult<()> {
-    match opts.map_request() {
-        MapRequest::None => Ok(()),
-        MapRequest::Native | MapRequest::Named(_) => {
-            fail(MetricError::new(ErrorKind::NoMap).with_metric(FAMILY))
-        }
-        _ => fail(MetricError::new(ErrorKind::NoMap).with_metric(FAMILY)),
+    if opts.skip_scores() && !opts.diagnostics() {
+        return fail(MetricError::new(ErrorKind::InvalidConfig).with_metric(FAMILY));
     }
+    helpers::validate_map_request(opts, core::iter::empty()).map_err(tag_family)
 }
 
 fn to_rect(r: PixelRect) -> Rect {
@@ -420,8 +419,12 @@ fn check_map_request(req: MapRequest<'_>, allowed: &[&str]) -> MetricResult<bool
         MapRequest::Named("") => {
             fail(MetricError::new(ErrorKind::InvalidConfig).with_metric(FAMILY))
         }
+        MapRequest::NamedSet(ks) if ks.is_empty() || ks.iter().any(|k| k.is_empty()) => {
+            fail(MetricError::new(ErrorKind::InvalidConfig).with_metric(FAMILY))
+        }
         MapRequest::Native if !allowed.is_empty() => Ok(true),
         MapRequest::Named(k) if allowed.contains(&k) => Ok(true),
+        MapRequest::NamedSet(ks) if ks.iter().all(|k| allowed.contains(k)) => Ok(true),
         _ => fail(MetricError::new(ErrorKind::NoMap).with_metric(FAMILY)),
     }
 }
@@ -797,8 +800,10 @@ fn plan_incremental(
 
 fn spatial_options(opts: EvalOpts<'_>) -> MetricResult<()> {
     opts.checkpoint()?;
-    helpers::validate_map_request(opts, [MAP_KEY])
-        .map_err(|error| helpers::context(error, FAMILY))?;
+    if opts.skip_scores() && !opts.diagnostics() {
+        return fail(MetricError::new(ErrorKind::InvalidConfig).with_metric(FAMILY));
+    }
+    helpers::validate_map_request(opts, [MAP_KEY]).map_err(tag_family)?;
     if cfg!(feature = "parallel") && opts.max_threads().is_some() {
         return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY));
     }
@@ -939,7 +944,8 @@ impl WarmReference for PreparedCvvdpSpatial {
         opts: EvalOpts<'_>,
     ) -> MetricResult<Assessment> {
         spatial_options(opts)?;
-        let want_map = !matches!(opts.map_request(), MapRequest::None);
+        let want_map = opts.map_request().wants_key(MAP_KEY);
+        let skip_scores = opts.skip_scores() && want_map;
         let scorer = &mut self.scorer;
         let score = with_planes(candidate, opts, (8, 8), &mut self.scratch, |planes| {
             native(scorer.score_warm_linear_reference_strided(planes, want_map))
@@ -956,7 +962,11 @@ impl WarmReference for PreparedCvvdpSpatial {
                 MapGrid::new(w, h)?,
             )?);
         }
-        Assessment::new(&SPATIAL_SCORES, vec![f64::from(score)], maps)
+        if skip_scores {
+            Assessment::from_maps(maps)
+        } else {
+            Assessment::new(&SPATIAL_SCORES, vec![f64::from(score)], maps)
+        }
     }
 
     fn with_evaluation(
@@ -966,7 +976,8 @@ impl WarmReference for PreparedCvvdpSpatial {
         consumer: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<()>,
     ) -> MetricResult<()> {
         spatial_options(opts)?;
-        let want_map = !matches!(opts.map_request(), MapRequest::None);
+        let want_map = opts.map_request().wants_key(MAP_KEY);
+        let skip_scores = opts.skip_scores() && want_map;
         let scorer = &mut self.scorer;
         let score = with_planes(candidate, opts, (8, 8), &mut self.scratch, |planes| {
             native(scorer.score_warm_linear_reference_strided(planes, want_map))
@@ -978,7 +989,7 @@ impl WarmReference for PreparedCvvdpSpatial {
             &[]
         };
         let eval = SpatialBorrowedEval {
-            jod: f64::from(score),
+            jod: (!skip_scores).then(|| f64::from(score)),
             map,
             size: candidate.size(),
         };

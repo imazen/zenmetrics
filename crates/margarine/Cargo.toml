@@ -97,3 +97,8 @@ required-features = ["cli"]
 name = "margarine-steer"
 path = "steer.rs"
 required-features = ["linear-steering"]
+
+[patch.crates-io]
+zenpixels = { git = "https://github.com/imazen/zenpixels.git", rev = "cf00510936d0a8d1877d89f224114b06c3cb8c97" }
+zenpsy-api = { git = "https://github.com/imazen/zenpixels.git", rev = "cf00510936d0a8d1877d89f224114b06c3cb8c97" }
+zenpsy-testkit = { git = "https://github.com/imazen/zenpixels.git", rev = "cf00510936d0a8d1877d89f224114b06c3cb8c97" }
