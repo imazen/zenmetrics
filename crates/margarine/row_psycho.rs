@@ -381,7 +381,7 @@ fn local_halo() -> usize {
     4.max(blur::support(MASK_RADIUS) + 3)
 }
 
-#[cfg(feature = "zenpsy")]
+#[allow(dead_code)]
 pub(crate) const fn kernel_len(sigma: f32) -> usize {
     let diff = (2.25 * sigma.abs()).max(1.0) as i32;
     (2 * diff + 1) as usize
@@ -389,7 +389,7 @@ pub(crate) const fn kernel_len(sigma: f32) -> usize {
 
 /// Exact steady-state heap bytes retained by a [`Graph`] after pulling rows
 /// across height `h` at scale width `w` (zero heap allocations).
-#[cfg(feature = "zenpsy")]
+#[allow(dead_code)]
 pub(crate) fn plan_graph_bytes(w: usize, h: usize) -> u64 {
     use core::mem::size_of;
 
