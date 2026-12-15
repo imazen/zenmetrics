@@ -679,6 +679,14 @@ fn plan_incremental(
     }
 
     let _ = check_map_request(query.map_request(), &[])?;
+    // Native cold incremental scores fault in code and allocator pages.
+    // The Linux calibration observed up to 504 KiB beyond the exact heap
+    // plan on 64x64–2560x1440 inputs. Charge it once at startup.
+    let runtime = if cfg!(target_family = "wasm") {
+        MemoryFootprint::ZERO
+    } else {
+        MemoryFootprint::host_only(MemoryAmount::bounded(0, 1024 * 1024))
+    };
     let lanes = query.concurrency().get().min(u32::MAX as usize) as u32;
     let owned = matches!(query.delivery(), OutputDelivery::Owned);
     let out_bytes = if owned {
@@ -707,6 +715,7 @@ fn plan_incremental(
             )
             .max(ret);
             Ok(ResourcePlan::modeled(op)
+                .with_context_init(runtime)
                 .with_prepare_peak(MemoryFootprint::host_only(MemoryAmount::Exact(prep)))
                 .with_retained(MemoryFootprint::host_only(MemoryAmount::Exact(ret)))
                 .with_wall_ms(wall_ms(px, 14)))
@@ -767,6 +776,7 @@ fn plan_incremental(
             };
             let cold = prep.max(ret.saturating_add(eval).saturating_add(scratch_result));
             Ok(ResourcePlan::modeled(op)
+                .with_context_init(runtime)
                 .with_eval_scratch(MemoryFootprint::host_only(MemoryAmount::Exact(cold)))
                 .with_output(MemoryFootprint::host_only(MemoryAmount::Exact(out_bytes)))
                 .with_concurrency(lanes)

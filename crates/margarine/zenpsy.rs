@@ -286,14 +286,35 @@ fn pool_threads(query: &ResourceQuery<'_>) -> MetricResult<usize> {
 
 #[inline]
 const fn rayon_context_init(threads: usize) -> MemoryFootprint {
+    // Serial cold runs on Linux used up to 759 KiB of resident code and
+    // allocator pages beyond the heap plan.
+    let runtime = if cfg!(target_family = "wasm") {
+        0
+    } else {
+        2 * 1024 * 1024
+    };
     if cfg!(feature = "rayon") {
         let threads = threads as u64;
         MemoryFootprint::host_only(MemoryAmount::bounded(
             5_000 + 7_150 * threads,
-            8_192 + 8_192 * threads,
+            8_192 + 8_192 * threads + runtime,
         ))
+    } else if runtime > 0 {
+        MemoryFootprint::host_only(MemoryAmount::bounded(0, runtime))
     } else {
         MemoryFootprint::ZERO
+    }
+}
+
+fn parallel_allocator_residency(pixels: u64, parallel: bool) -> u64 {
+    // With parallel distance bands, the Linux allocator retains pages from
+    // work that has already been freed. At 2560x1440 the residual reached
+    // 12,678 KiB. A single-arena control lowered it. Charge six bytes per
+    // evaluated pixel to the upper bound, leaving the live-heap model exact.
+    if parallel && !cfg!(target_family = "wasm") {
+        pixels.saturating_mul(6)
+    } else {
+        0
     }
 }
 
@@ -398,10 +419,12 @@ fn plan_margarine(
             let est_inner = est_core.max(score_bytes.saturating_add(map_result));
             let bnd_inner = bnd_core.max(score_bytes.saturating_add(map_result));
             let est = ucopy.max(ulive.saturating_add(est_inner));
+            let parallel_runtime = parallel_allocator_residency(px, est_par);
             let bnd_slack = if bnd_par { 2048 } else { 0 };
             let bnd = ucopy
                 .max(ulive.saturating_add(bnd_inner))
-                .saturating_add(bnd_slack);
+                .saturating_add(bnd_slack)
+                .saturating_add(parallel_runtime);
             let eval_amt = if est == bnd {
                 MemoryAmount::Exact(est)
             } else {
@@ -451,7 +474,8 @@ fn plan_margarine(
             let bnd_slack = if bnd_par { 2048 } else { 0 };
             let eval_bnd = c_ucopy
                 .max(c_ulive.saturating_add(eval_bnd_inner))
-                .saturating_add(bnd_slack);
+                .saturating_add(bnd_slack)
+                .saturating_add(parallel_allocator_residency(px, est_par));
 
             let cold_est = prep.max(ret.saturating_add(eval_est));
             let cold_bnd = prep.max(ret.saturating_add(eval_bnd));

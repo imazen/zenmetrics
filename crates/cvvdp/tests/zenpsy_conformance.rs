@@ -595,10 +595,18 @@ fn closed_form_resource_plans_exact_retained_and_context_init() {
     let frame = mk_frame(&buf, w, h);
     let spec = FrameSpec::from_frame(&frame);
 
-    // Incremental Cvvdp: always serial, zero context_init, exact retained/prepare/eval/patch.
+    // Incremental Cvvdp is serial, with a separate native cold-runtime bound.
     let inc = Cvvdp::new(DisplayPreset::Standard4k);
     let inc_prep = plan_prepare(&inc, &ResourceQuery::new(spec.clone())).unwrap();
-    assert_eq!(inc_prep.context_init(), MemoryFootprint::ZERO);
+    assert_eq!(inc_prep.context_init().host().estimate_bytes(), Some(0));
+    assert_eq!(
+        inc_prep.context_init().host().upper_bound_bytes(),
+        Some(if cfg!(target_family = "wasm") {
+            0
+        } else {
+            1024 * 1024
+        })
+    );
     let inc_ret = match inc_prep.retained().host() {
         MemoryAmount::Exact(b) => b,
         other => panic!("expected exact retained, got {other:?}"),

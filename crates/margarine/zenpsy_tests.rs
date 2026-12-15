@@ -530,7 +530,15 @@ fn closed_form_resource_plans_exact_retained_regions_and_modes() {
         if cfg!(feature = "rayon") {
             assert!(pplan.context_init().host().estimate_bytes().unwrap() > 0);
         } else {
-            assert_eq!(pplan.context_init(), MemoryFootprint::ZERO);
+            assert_eq!(pplan.context_init().host().estimate_bytes(), Some(0));
+            assert_eq!(
+                pplan.context_init().host().upper_bound_bytes(),
+                Some(if cfg!(target_family = "wasm") {
+                    0
+                } else {
+                    2 * 1024 * 1024
+                })
+            );
         }
         let prep = metric.warm_reference(&frame, EvalOpts::new()).unwrap();
         let expected_ret =
