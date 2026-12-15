@@ -295,9 +295,16 @@ const fn rayon_context_init(threads: usize) -> MemoryFootprint {
     };
     if cfg!(feature = "rayon") {
         let threads = threads as u64;
+        // In tiny repeated cold calls, resident Rayon stacks and allocator
+        // pages could exceed the process allowance even at 40 workers.
+        let resident_worker = if cfg!(target_family = "wasm") {
+            0
+        } else {
+            48 * 1024
+        };
         MemoryFootprint::host_only(MemoryAmount::bounded(
             5_000 + 7_150 * threads,
-            8_192 + 8_192 * threads + runtime,
+            8_192 + (8_192 + resident_worker) * threads + runtime,
         ))
     } else if runtime > 0 {
         MemoryFootprint::host_only(MemoryAmount::bounded(0, runtime))
