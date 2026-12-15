@@ -646,7 +646,8 @@ fn closed_form_resource_plans_exact_retained_and_context_init() {
         )
         .unwrap();
     let expected_map_out = u64::from(w) * u64::from(h) * 4
-        + core::mem::size_of::<zenpsy_api::helpers::MapData>() as u64;
+        + size_of::<zenpsy_api::helpers::MapData>() as u64
+        + size_of::<(zenpsy_api::ScoreSpec, f64)>() as u64;
     assert_eq!(
         sp_own.output().host(),
         MemoryAmount::Exact(expected_map_out)

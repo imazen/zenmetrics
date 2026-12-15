@@ -554,7 +554,9 @@ fn closed_form_resource_plans_exact_retained_regions_and_modes() {
                     .with_delivery(OutputDelivery::Owned),
             )
             .unwrap();
-        let expected_map_out = (w * h * 4 + core::mem::size_of::<helpers::MapData>()) as u64;
+        let expected_map_out = (w * h * 4
+            + size_of::<helpers::MapData>()
+            + SPECS.len() * size_of::<(ScoreSpec, f64)>()) as u64;
         assert_eq!(own.output().host(), MemoryAmount::Exact(expected_map_out));
 
         let lend = prep

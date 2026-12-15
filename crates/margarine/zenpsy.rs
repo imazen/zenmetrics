@@ -221,22 +221,21 @@ fn unpack_bytes(spec: &FrameSpec, w: u64, h: u64) -> (u64, u64) {
     (planes_live.saturating_add(extracted), planes_live)
 }
 
-#[inline]
-const fn owned_assessment_score_bytes() -> u64 {
-    // values: Vec<f64> (5 * 8) coexists briefly with Assessment::scores: Vec<(ScoreSpec, f64)>
-    (SPECS.len() as u64).saturating_mul(
-        (core::mem::size_of::<f64>() + core::mem::size_of::<(ScoreSpec, f64)>()) as u64,
-    )
-}
+const ASSESSMENT_SCORE_BYTES: u64 = (SPECS.len() * size_of::<(ScoreSpec, f64)>()) as u64;
+const TEMP_SCORE_BYTES: u64 = (SPECS.len() * size_of::<f64>()) as u64;
 
 #[inline]
-const fn owned_map_output_bytes(px: u64, want_map: bool, delivery: OutputDelivery) -> u64 {
-    if want_map && matches!(delivery, OutputDelivery::Owned) {
-        px.saturating_mul(core::mem::size_of::<f32>() as u64)
-            .saturating_add(core::mem::size_of::<helpers::MapData>() as u64)
+const fn owned_output_bytes(px: u64, want_map: bool, delivery: OutputDelivery) -> u64 {
+    if !matches!(delivery, OutputDelivery::Owned) {
+        return 0;
+    }
+    let map_bytes = if want_map {
+        px.saturating_mul(size_of::<f32>() as u64)
+            .saturating_add(size_of::<helpers::MapData>() as u64)
     } else {
         0
-    }
+    };
+    ASSESSMENT_SCORE_BYTES.saturating_add(map_bytes)
 }
 
 #[inline]
@@ -254,22 +253,45 @@ const fn wall_ms(px: u64, ns_per_px: u32) -> u64 {
 }
 
 #[inline]
-fn check_threads(query: &ResourceQuery<'_>) -> MetricResult<(bool, bool, u16)> {
-    if cfg!(feature = "rayon") {
+fn pool_threads(query: &ResourceQuery<'_>) -> MetricResult<usize> {
+    #[cfg(feature = "rayon")]
+    {
         if query.max_threads().is_some() {
             return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY));
         }
-        let avail = std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get);
-        Ok((avail > 1, true, 2))
-    } else {
-        Ok((false, false, 1))
+        if rayon::current_thread_index().is_some() {
+            return Ok(rayon::current_num_threads());
+        }
+        let configured = std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .or_else(|| {
+                std::env::var("RAYON_RS_NUM_CPUS")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+            });
+        Ok(configured
+            .filter(|&threads| threads != 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get)
+            })
+            .min(rayon::max_num_threads()))
+    }
+    #[cfg(not(feature = "rayon"))]
+    {
+        let _ = query;
+        Ok(1)
     }
 }
 
 #[inline]
-const fn rayon_context_init() -> MemoryFootprint {
+const fn rayon_context_init(threads: usize) -> MemoryFootprint {
     if cfg!(feature = "rayon") {
-        MemoryFootprint::host_only(MemoryAmount::bounded(212_992, 385_024))
+        let threads = threads as u64;
+        MemoryFootprint::host_only(MemoryAmount::bounded(
+            5_000 + 7_150 * threads,
+            8_192 + 8_192 * threads,
+        ))
     } else {
         MemoryFootprint::ZERO
     }
@@ -298,15 +320,24 @@ fn plan_margarine(
     }
 
     let want_map = check_map_request(query.map_request())?;
-    let (est_par, bnd_par, max_scaling) = check_threads(query)?;
+    let threads = pool_threads(query)?;
+    let est_par = threads > 1;
+    let bnd_par = cfg!(feature = "rayon");
+    let max_scaling = if bnd_par { 2 } else { 1 };
     let lanes = query.concurrency().get().min(u32::MAX as usize) as u32;
-    let ctx = rayon_context_init();
+    let ctx = rayon_context_init(threads);
     let (prep_ns, eval_ns) = if config.single_resolution {
         (27, 52)
     } else {
         (33, 67)
     };
-    let score_bytes = owned_assessment_score_bytes();
+    // Lending uses the trait's default adapter and holds the whole result
+    // during the callback. Owned delivery reports retained output separately.
+    let score_bytes = if matches!(query.delivery(), OutputDelivery::Owned) {
+        TEMP_SCORE_BYTES
+    } else {
+        TEMP_SCORE_BYTES + ASSESSMENT_SCORE_BYTES
+    };
 
     match op {
         OperationKind::PrepareRegion { region } => {
@@ -348,8 +379,8 @@ fn plan_margarine(
             // builds Assessment + optional map internally even on Lending delivery.
             let is_owned = matches!(query.delivery(), OutputDelivery::Owned);
             let include_map_in_scratch = want_map && !is_owned;
-            let map_vec_extra = if include_map_in_scratch {
-                core::mem::size_of::<helpers::MapData>() as u64
+            let map_result = if include_map_in_scratch {
+                owned_output_bytes(px, true, OutputDelivery::Owned) - ASSESSMENT_SCORE_BYTES
             } else {
                 0
             };
@@ -364,8 +395,8 @@ fn plan_margarine(
             );
             // `assessment(result)` allocates after `compare_rows` drops its streams,
             // so its tiny score-vector overhead only dominates on the smallest inputs.
-            let est_inner = est_core.max(score_bytes.saturating_add(map_vec_extra));
-            let bnd_inner = bnd_core.max(score_bytes.saturating_add(map_vec_extra));
+            let est_inner = est_core.max(score_bytes.saturating_add(map_result));
+            let bnd_inner = bnd_core.max(score_bytes.saturating_add(map_result));
             let est = ucopy.max(ulive.saturating_add(est_inner));
             let bnd_slack = if bnd_par { 2048 } else { 0 };
             let bnd = ucopy
@@ -376,7 +407,7 @@ fn plan_margarine(
             } else {
                 MemoryAmount::bounded(est, bnd)
             };
-            let out_bytes = owned_map_output_bytes(px, want_map, query.delivery());
+            let out_bytes = owned_output_bytes(px, want_map, query.delivery());
             Ok(ResourcePlan::modeled(op)
                 .with_eval_scratch(MemoryFootprint::host_only(eval_amt))
                 .with_output(MemoryFootprint::host_only(MemoryAmount::Exact(out_bytes)))
@@ -400,8 +431,8 @@ fn plan_margarine(
 
             let is_owned = matches!(query.delivery(), OutputDelivery::Owned);
             let include_map_in_scratch = want_map && !is_owned;
-            let map_vec_extra = if include_map_in_scratch {
-                core::mem::size_of::<helpers::MapData>() as u64
+            let map_result = if include_map_in_scratch {
+                owned_output_bytes(px, true, OutputDelivery::Owned) - ASSESSMENT_SCORE_BYTES
             } else {
                 0
             };
@@ -414,8 +445,8 @@ fn plan_margarine(
                 est_par,
                 bnd_par,
             );
-            let eval_est_inner = eval_est_core.max(score_bytes.saturating_add(map_vec_extra));
-            let eval_bnd_inner = eval_bnd_core.max(score_bytes.saturating_add(map_vec_extra));
+            let eval_est_inner = eval_est_core.max(score_bytes.saturating_add(map_result));
+            let eval_bnd_inner = eval_bnd_core.max(score_bytes.saturating_add(map_result));
             let eval_est = c_ucopy.max(c_ulive.saturating_add(eval_est_inner));
             let bnd_slack = if bnd_par { 2048 } else { 0 };
             let eval_bnd = c_ucopy
@@ -429,7 +460,7 @@ fn plan_margarine(
             } else {
                 MemoryAmount::bounded(cold_est, cold_bnd)
             };
-            let out_bytes = owned_map_output_bytes(px, want_map, query.delivery());
+            let out_bytes = owned_output_bytes(px, want_map, query.delivery());
             Ok(ResourcePlan::modeled(op)
                 .with_context_init(ctx)
                 .with_eval_scratch(MemoryFootprint::host_only(cold_amt))

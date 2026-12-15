@@ -442,24 +442,20 @@ fn unpack_bytes(spec: &FrameSpec, w: usize, h: usize) -> u64 {
         .saturating_mul(core::mem::size_of::<f32>() as u64)
 }
 
-/// Exact transient+retained heap bytes for `Assessment::new` scalar vector(s).
 #[inline]
 const fn owned_assessment_score_bytes(n_scores: usize) -> u64 {
-    // values: Vec<f64> (n_scores * 8) coexists briefly with Assessment::scores: Vec<(ScoreSpec, f64)>
-    (n_scores as u64).saturating_mul(
-        (core::mem::size_of::<f64>() + core::mem::size_of::<(ScoreSpec, f64)>()) as u64,
-    )
+    (n_scores * size_of::<(ScoreSpec, f64)>()) as u64
 }
 
-/// Exact owned map output bytes when `want_map && delivery == OutputDelivery::Owned`.
 #[inline]
-const fn owned_map_output_bytes(px: u64, want_map: bool, delivery: OutputDelivery) -> u64 {
-    if want_map && matches!(delivery, OutputDelivery::Owned) {
+const fn spatial_output_bytes(px: u64, want_map: bool) -> u64 {
+    let map = if want_map {
         px.saturating_mul(core::mem::size_of::<f32>() as u64)
             .saturating_add(core::mem::size_of::<MapData>() as u64)
     } else {
         0
-    }
+    };
+    map.saturating_add(owned_assessment_score_bytes(SPATIAL_SCORES.len()))
 }
 
 #[inline]
@@ -477,27 +473,41 @@ const fn wall_ms(px: u64, ns_per_px: u32) -> u64 {
 }
 
 #[inline]
-fn spatial_threads(query: &ResourceQuery<'_>) -> MetricResult<(usize, usize)> {
-    if cfg!(feature = "parallel") {
-        if query.max_threads().is_some() {
-            return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY));
+fn spatial_pool_threads() -> usize {
+    #[cfg(feature = "parallel")]
+    {
+        if rayon::current_thread_index().is_some() {
+            return rayon::current_num_threads();
         }
-        #[cfg(feature = "std")]
-        let avail = std::thread::available_parallelism()
-            .map_or(1, core::num::NonZeroUsize::get)
-            .clamp(1, 32);
-        #[cfg(not(feature = "std"))]
-        let avail = 8usize;
-        Ok((avail, avail.max(8)))
-    } else {
-        Ok((1, 1))
+        let configured = std::env::var("RAYON_NUM_THREADS")
+            .ok()
+            .and_then(|value| value.parse::<usize>().ok())
+            .or_else(|| {
+                std::env::var("RAYON_RS_NUM_CPUS")
+                    .ok()
+                    .and_then(|value| value.parse().ok())
+            });
+        configured
+            .filter(|&threads| threads != 0)
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get)
+            })
+            .min(rayon::max_num_threads())
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        1
     }
 }
 
 #[inline]
-const fn spatial_context_init() -> MemoryFootprint {
+const fn spatial_context_init(threads: usize) -> MemoryFootprint {
     if cfg!(feature = "parallel") {
-        MemoryFootprint::host_only(MemoryAmount::bounded(212_992, 385_024))
+        let threads = threads as u64;
+        MemoryFootprint::host_only(MemoryAmount::bounded(
+            5_000 + 7_150 * threads,
+            8_192 + 8_192 * threads,
+        ))
     } else {
         MemoryFootprint::ZERO
     }
@@ -524,16 +534,19 @@ fn plan_spatial(
     }
 
     let want_map = check_map_request(query.map_request(), &[MAP_KEY])?;
-    let (est_t, bnd_t) = spatial_threads(query)?;
-    let max_scaling = if cfg!(feature = "parallel") {
-        bnd_t.min(u16::MAX as usize) as u16
-    } else {
-        1
-    };
+    if cfg!(feature = "parallel") && query.max_threads().is_some() {
+        return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY));
+    }
+    let pool_threads = spatial_pool_threads();
+    let est_t = pool_threads.min(32);
+    // The fixed partition caps simultaneous band work at 32 even in
+    // an explicitly configured caller pool.
+    let bnd_t = if cfg!(feature = "parallel") { 32 } else { 1 };
     let lanes = query.concurrency().get().min(u32::MAX as usize) as u32;
-    let ctx = spatial_context_init();
-    let score_owned = if matches!(query.delivery(), OutputDelivery::Owned) {
-        owned_assessment_score_bytes(SPATIAL_SCORES.len())
+    let ctx = spatial_context_init(pool_threads);
+    let owned = matches!(query.delivery(), OutputDelivery::Owned);
+    let temp_scores = if owned || op == OperationKind::Evaluate {
+        (SPATIAL_SCORES.len() * size_of::<f64>()) as u64
     } else {
         0
     };
@@ -558,7 +571,7 @@ fn plan_spatial(
                 .with_context_init(ctx)
                 .with_prepare_peak(MemoryFootprint::host_only(prep_amt))
                 .with_retained(MemoryFootprint::host_only(MemoryAmount::Exact(ret)))
-                .with_max_scaling_threads(max_scaling)
+                .with_max_scaling_threads(bnd_t as u16)
                 .with_wall_ms(wall_ms(px, 8)))
         }
         OperationKind::WarmEvaluate => {
@@ -581,16 +594,20 @@ fn plan_spatial(
                 n_levels,
                 unpack_bytes(c, w, h),
                 want_map,
-                score_owned,
+                temp_scores,
                 est_t,
                 bnd_t,
             );
-            let out_bytes = owned_map_output_bytes(px, want_map, query.delivery());
+            let out_bytes = if owned {
+                spatial_output_bytes(px, want_map)
+            } else {
+                0
+            };
             Ok(ResourcePlan::modeled(op)
                 .with_eval_scratch(MemoryFootprint::host_only(MemoryAmount::bounded(se, sb)))
                 .with_output(MemoryFootprint::host_only(MemoryAmount::Exact(out_bytes)))
                 .with_concurrency(lanes)
-                .with_max_scaling_threads(max_scaling)
+                .with_max_scaling_threads(bnd_t as u16)
                 .with_wall_ms(wall_ms(px, 20)))
         }
         OperationKind::Evaluate => {
@@ -616,13 +633,14 @@ fn plan_spatial(
                 n_levels,
                 unpack_bytes(c, w, h),
                 want_map,
-                score_owned,
+                temp_scores,
                 est_t,
                 bnd_t,
             );
-            let cold_est = pe.max(ret.saturating_add(se));
-            let cold_bnd = pb.max(ret.saturating_add(sb));
-            let out_bytes = owned_map_output_bytes(px, want_map, query.delivery());
+            let output = spatial_output_bytes(px, want_map);
+            let (out_bytes, scratch_result) = if owned { (output, 0) } else { (0, output) };
+            let cold_est = pe.max(ret.saturating_add(se).saturating_add(scratch_result));
+            let cold_bnd = pb.max(ret.saturating_add(sb).saturating_add(scratch_result));
             Ok(ResourcePlan::modeled(op)
                 .with_context_init(ctx)
                 .with_eval_scratch(MemoryFootprint::host_only(MemoryAmount::bounded(
@@ -630,7 +648,7 @@ fn plan_spatial(
                 )))
                 .with_output(MemoryFootprint::host_only(MemoryAmount::Exact(out_bytes)))
                 .with_concurrency(lanes)
-                .with_max_scaling_threads(max_scaling)
+                .with_max_scaling_threads(bnd_t as u16)
                 .with_wall_ms(wall_ms(px, 28)))
         }
         _ => unreachable!(),
@@ -662,8 +680,14 @@ fn plan_incremental(
 
     let _ = check_map_request(query.map_request(), &[])?;
     let lanes = query.concurrency().get().min(u32::MAX as usize) as u32;
-    let score_owned = if matches!(query.delivery(), OutputDelivery::Owned) {
+    let owned = matches!(query.delivery(), OutputDelivery::Owned);
+    let out_bytes = if owned {
         owned_assessment_score_bytes(SCORE_SPECS.len())
+    } else {
+        0
+    };
+    let score_scratch = if owned || op == OperationKind::Evaluate {
+        (SCORE_SPECS.len() * size_of::<f64>()) as u64
     } else {
         0
     };
@@ -706,10 +730,11 @@ fn plan_incremental(
                 h,
                 n_levels,
                 unpack_bytes(c, w, h),
-                score_owned,
+                score_scratch,
             );
             Ok(ResourcePlan::modeled(op)
                 .with_eval_scratch(MemoryFootprint::host_only(MemoryAmount::Exact(eval)))
+                .with_output(MemoryFootprint::host_only(MemoryAmount::Exact(out_bytes)))
                 .with_concurrency(lanes)
                 .with_wall_ms(wall_ms(px, 17)))
         }
@@ -733,11 +758,17 @@ fn plan_incremental(
                 h,
                 n_levels,
                 unpack_bytes(c, w, h),
-                score_owned,
+                score_scratch,
             );
-            let cold = prep.max(ret.saturating_add(eval));
+            let scratch_result = if owned {
+                0
+            } else {
+                owned_assessment_score_bytes(SCORE_SPECS.len())
+            };
+            let cold = prep.max(ret.saturating_add(eval).saturating_add(scratch_result));
             Ok(ResourcePlan::modeled(op)
                 .with_eval_scratch(MemoryFootprint::host_only(MemoryAmount::Exact(cold)))
+                .with_output(MemoryFootprint::host_only(MemoryAmount::Exact(out_bytes)))
                 .with_concurrency(lanes)
                 .with_wall_ms(wall_ms(px, 31)))
         }
@@ -787,11 +818,12 @@ fn plan_incremental(
                 n_levels,
                 to_rect(region),
                 unpack_bytes(patch, region.width as usize, region.height as usize),
-                score_owned,
+                score_scratch,
             );
             let halo_px = u64::from(PATCH_HALO_PX).saturating_mul(u64::from(PATCH_HALO_PX));
             Ok(ResourcePlan::modeled(op)
                 .with_eval_scratch(MemoryFootprint::host_only(MemoryAmount::Exact(probe)))
+                .with_output(MemoryFootprint::host_only(MemoryAmount::Exact(out_bytes)))
                 .with_wall_ms(wall_ms(px.saturating_add(halo_px), 17)))
         }
         _ => unreachable!(),
