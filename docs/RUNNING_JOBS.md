@@ -4,6 +4,9 @@ A practical, end-to-end guide to declaring work, bringing up a heterogeneous fle
 **persistent on-prem box**), running it, reading results, and tearing down. It is honest about what is
 production-proven versus what you supply (the **executor** for real encode/score work).
 
+See [held-out evaluation](HELD_OUT_EVALUATION.md) for split admission,
+exposure logging, and output rules for protected datasets.
+
 ---
 
 ## 1. The mental model — one queue, many interchangeable workers
