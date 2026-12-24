@@ -87,7 +87,7 @@ avif-svt = ["avif", "zenavif/encode-svt-rs"]
 jpegai = ["dep:zenjpegai"]
 # `avif-aom`: the zenavif `backend: "aom-rs"` sweep knob — the pure-Rust
 # zenav1-aom ALLINTRA encoder port, exercised on EVERY cell and byte-verified
-# against the pinned C libaom v3.14.1 oracle (aom-sys-ref, cmake-built by its
+# against the pinned C reference encoder (aom-sys-ref, cmake-built by its
 # build.rs): the port's frame OBU payload must equal the oracle's or the cell
 # fails loud. The port still bootstraps its sequence/frame HEADER FIELDS from the
 # oracle stream (its coding decisions are its own), so the oracle is a build+run

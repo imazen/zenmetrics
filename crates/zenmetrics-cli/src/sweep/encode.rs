@@ -2589,7 +2589,7 @@ mod aom_rs_depth_tests {
     /// 12-bit is included because it is REAL on this backend, not aspirational:
     /// zenav1-aom carries `encoder_gate_bd12_mono` and
     /// `encoder_gate_bd10_bd12_420` in its DEFAULT (un-ignored) test tier, and
-    /// every cell here is compared byte-for-byte against the C libaom v3.14.1
+    /// every cell here is compared byte-for-byte against the pinned C
     /// oracle before any bytes are emitted. (zenavif's own `EncodeBitDepth` has
     /// no `Twelve` and SVT-AV1 refuses 12 at init — those are different
     /// backends; see the capability matrix in

@@ -179,10 +179,8 @@ zenflate	https://github.com/imazen/zenflate.git	../zenflate	71ee10b6ce5317de74b2
 # manifest load, so the path must exist. None of zenav1-aom's crates
 # carry a path dep outside its own repo (verified against its
 # workspace + per-crate manifests), so no further siblings cascade
-# from this one. Pinned to a zenav1-aom main commit with green CI.
-# 5d779f86: a7b1ab13's zenav1-aom-dsp / -encode dependency lists no
-# longer match the lock.
-zenav1-aom	https://github.com/imazen/zenav1-aom.git	../zenav1-aom	5d779f86a65e59f549884dd77d94842e5a199c99	-
+# from this one. Use the dispatched transform predictors for screen stills.
+zenav1-aom	https://github.com/imazen/zenav1-aom.git	../zenav1-aom	06a6ab9b61a31391fdc2862a11e1f24306eb1d7f	-
 # zenmetrics-cli's `bmp` feature path-deps zenbitmaps too
 # (`../../../zenbitmaps`, PNM/PAM/PFM/BMP/farbfeld — added in
 # 5be5da80's BMP decode arm without this clone, the same "path must
