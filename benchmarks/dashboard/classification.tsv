@@ -616,6 +616,9 @@ benchmarks/mac_validation_2026-10-18/ort-results.tsv	ignored	Native correctness 
 benchmarks/mac_validation_2026-10-18/providers.tsv	ignored	Native correctness validation provenance and incomplete memory-guarded parity, not performance measurements
 benchmarks/mac_validation_2026-10-18/results.tsv	ignored	Native correctness validation; pass/fail and parity evidence, not performance measurements
 benchmarks/mac_validation_2026-10-18/stlpips-metal-variation-2026-10-19.json	ignored	Retained unqualified numerical diagnostic; not timing or oracle qualification
+benchmarks/margarine/jxl-rdo_2026-12-04/accuracy.csv	ignored	RDO approximation accuracy against the canonical method on generated fixtures. See crates/margarine/JXL_RDO.md.
+benchmarks/margarine/jxl-rdo_2026-12-04/scores.csv	ignored	Per-distortion scalar witnesses for the RDO approximation comparison. See crates/margarine/JXL_RDO.md.
+benchmarks/margarine/jxl-rdo_2026-12-04/timing.csv	ignored	RDO microbenchmark by generated fixture, frame size and method. See crates/margarine/JXL_RDO.md.
 benchmarks/margarine/margarine_aic2026_inventory_2026-09-25.json	ignored	Historical spatial/steering/diagnostic artifact; not a raw correlation leaderboard table.
 benchmarks/margarine/margarine_avif_training_inventory_2026-09-26.json	ignored	Historical spatial/steering/diagnostic artifact; not a raw correlation leaderboard table.
 benchmarks/margarine/margarine_borrowed_rows_live1_parity_2026-09-26.json	ignored	Historical spatial/steering/diagnostic artifact; not a raw correlation leaderboard table.
