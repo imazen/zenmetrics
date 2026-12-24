@@ -216,6 +216,7 @@ const WEBP_KNOBS: &[&str] = &[
     "smooth_segment_map",
     "sharp_yuv",
 ];
+const AOM_KNOBS: &[&str] = &["backend", "speed", "bd", "chroma"];
 const AVIF_KNOBS: &[&str] = &[
     "speed",
     "lossless",
@@ -289,7 +290,13 @@ fn reject_unknown_knobs(
     codec: CodecKind,
     knobs: &Map<String, Value>,
 ) -> Result<(), Box<dyn Error>> {
-    let allowed = codec.recognized_knobs();
+    let allowed = if codec == CodecKind::Zenavif
+        && knobs.get("backend").and_then(Value::as_str) == Some("aom-rs")
+    {
+        AOM_KNOBS
+    } else {
+        codec.recognized_knobs()
+    };
     for key in knobs.keys() {
         if !allowed.contains(&key.as_str()) {
             let mut names: Vec<&str> = allowed.to_vec();
@@ -1607,14 +1614,19 @@ fn encode_avif_aom_rs(
 ) -> Result<EncodedCell, Box<dyn Error>> {
     use aom_bench::EncodeCell;
     use aom_bench::rd_close::splice_frame_obu;
-    use aom_dsp::entropy::leb128::uleb_decode;
-    use aom_dsp::entropy::obu::read_obu_header;
+    use aom_dsp::entropy::{
+        header::{read_sequence_header_obu, write_sequence_header_obu},
+        leb128::{uleb_decode, uleb_encode},
+        obu::read_obu_header,
+        rb::ReadBitBuffer,
+        wb::WriteBitBuffer,
+    };
     use std::time::Instant;
+    use zenavif_serialize::constants::{
+        ColorPrimaries, MatrixCoefficients, TransferCharacteristics,
+    };
 
-    if let Some(unknown) = knobs
-        .keys()
-        .find(|k| !["backend", "speed", "bd", "chroma"].contains(&k.as_str()))
-    {
+    if let Some(unknown) = knobs.keys().find(|k| !AOM_KNOBS.contains(&k.as_str())) {
         return Err(format!(
             "zenavif aom-rs backend: knob '{unknown}' is not wired (supported: backend, speed, \
              bd, chroma); refusing to silently ignore it"
@@ -1641,14 +1653,20 @@ fn encode_avif_aom_rs(
             .into());
         }
     }
-    let speed = knobs.get("speed").and_then(Value::as_u64).unwrap_or(6);
+    let integer = |name: &str, default| match knobs.get(name) {
+        None => Ok(default),
+        Some(v) => v
+            .as_u64()
+            .ok_or_else(|| format!("aom-rs {name}={v} must be a nonnegative integer")),
+    };
+    let speed = integer("speed", 6)?;
     if speed > 9 {
         return Err(format!(
             "aom-rs speed={speed} out of the byte-verified --cpu-used range 0..=9"
         )
         .into());
     }
-    let bd = knobs.get("bd").and_then(Value::as_u64).unwrap_or(8);
+    let bd = integer("bd", 8)?;
     if !matches!(bd, 8 | 10 | 12) {
         return Err(format!("aom-rs bd={bd} is not an AV1 bit depth (8, 10 or 12)").into());
     }
@@ -1836,7 +1854,11 @@ fn encode_avif_aom_rs(
     }
     let tu = splice_frame_obu(&bootstrap, &port_payload);
     // AVIF item data = the OBU sequence without temporal delimiters (type 2).
-    let mut obus = Vec::with_capacity(tu.len());
+    let primaries = ColorPrimaries::Bt709;
+    let transfer = TransferCharacteristics::Srgb;
+    let matrix = MatrixCoefficients::Bt601;
+    let mut have_sequence = false;
+    let mut obus = Vec::with_capacity(tu.len() + 3);
     let mut pos = 0usize;
     while pos < tu.len() {
         let hdr =
@@ -1847,25 +1869,60 @@ fn encode_avif_aom_rs(
         }
         let (size, size_bytes) =
             uleb_decode(&tu[after..]).ok_or("aom-rs: malformed OBU size in port stream")?;
-        let end = after + size_bytes + size as usize;
-        if end > tu.len() {
-            return Err("aom-rs: truncated OBU in port stream".into());
-        }
-        if hdr.obu_type != 2 {
-            obus.extend_from_slice(&tu[pos..end]);
+        let payload = after + size_bytes;
+        let end = payload
+            .checked_add(usize::try_from(size)?)
+            .filter(|&end| end <= tu.len())
+            .ok_or("aom-rs: truncated OBU in port stream")?;
+        match hdr.obu_type {
+            1 => {
+                // The oracle defaults to studio range. Only change the sequence
+                // color description, after verifying the entire frame payload.
+                // Reject any syntax the header writer cannot reproduce exactly.
+                let original = &tu[payload..end];
+                let mut reader = ReadBitBuffer::new(original);
+                let mut seq = read_sequence_header_obu(&mut reader);
+                let mut check = WriteBitBuffer::new();
+                write_sequence_header_obu(&mut check, &seq);
+                if have_sequence
+                    || reader.error
+                    || reader.syntax_error.is_some()
+                    || check.bytes() != original
+                {
+                    return Err("aom-rs: invalid or unsupported sequence header".into());
+                }
+                have_sequence = true;
+                seq.color_config.color_primaries = primaries as i32;
+                seq.color_config.transfer_characteristics = transfer as i32;
+                seq.color_config.matrix_coefficients = matrix as i32;
+                seq.color_config.color_range = true;
+                let mut writer = WriteBitBuffer::new();
+                write_sequence_header_obu(&mut writer, &seq);
+                let length = uleb_encode(writer.bytes().len() as u64, 8)
+                    .ok_or("aom-rs: sequence header too large")?;
+                obus.extend_from_slice(&tu[pos..after]);
+                obus.extend_from_slice(&length);
+                obus.extend_from_slice(writer.bytes());
+            }
+            2 => {}
+            _ => obus.extend_from_slice(&tu[pos..end]),
         }
         pos = end;
     }
+    if !have_sequence {
+        return Err("aom-rs: missing sequence header".into());
+    }
     let mut aviffy = zenavif_serialize::Aviffy::new();
     aviffy
-        .set_color_primaries(zenavif_serialize::constants::ColorPrimaries::Bt709)
-        .set_transfer_characteristics(zenavif_serialize::constants::TransferCharacteristics::Srgb)
-        .set_matrix_coefficients(zenavif_serialize::constants::MatrixCoefficients::Bt601)
-        .set_full_color_range(true);
+        .set_color_primaries(primaries)
+        .set_transfer_characteristics(transfer)
+        .set_matrix_coefficients(matrix)
+        .set_full_color_range(true)
+        .set_strict_payload_agreement(true);
     // The container's `pixi`/`av1C` depth must match the coded depth, or the
     // file lies about itself to every decoder that reads the container before
     // the sequence header.
-    let bytes = aviffy.to_vec(&obus, None, source.width, source.height, bd as u8);
+    let bytes = aviffy.try_to_vec(&obus, None, source.width, source.height, bd as u8)?;
     let encode_ms = start.elapsed().as_secs_f64() * 1000.0;
     Ok(EncodedCell { bytes, encode_ms })
 }
@@ -2306,6 +2363,66 @@ mod aom_rs_depth_tests {
             width: w,
             height: h,
         }
+    }
+
+    #[test]
+    fn fresh_sdr_color_matches_in_av1_and_avif() {
+        // Same quality and speed as the original range regression. Read the
+        // primary item separately so a container override cannot mask it.
+        let src = source(256, 256);
+        let dir = tempfile::tempdir().unwrap();
+        for bd in [8u8, 10, 12] {
+            let k = knobs(&[
+                ("backend", Value::from("aom-rs")),
+                ("speed", Value::from(8)),
+                ("bd", Value::from(bd)),
+            ]);
+            let cell = encode(CodecKind::Zenavif, &src, 100.0, &k).unwrap();
+            let parser = zenavif_parse::AvifParser::from_bytes(&cell.bytes).unwrap();
+            let av1 = parser.primary_metadata().unwrap();
+            assert_eq!(
+                (
+                    av1.color_primaries,
+                    av1.transfer_characteristics,
+                    av1.matrix_coefficients,
+                    av1.full_range,
+                    av1.bit_depth
+                ),
+                (1, 13, 6, true, bd)
+            );
+            assert!(matches!(
+                parser.nclx_color_info(),
+                Some(zenavif_parse::ColorInformation::Nclx {
+                    color_primaries: 1,
+                    transfer_characteristics: 13,
+                    matrix_coefficients: 6,
+                    full_range: true,
+                    ..
+                })
+            ));
+            let path = dir.path().join(format!("sdr-{bd}.avif"));
+            std::fs::write(&path, cell.bytes).unwrap();
+            let status = std::process::Command::new("python3")
+                .arg(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/../../scripts/jobsys/check_avif_color_signaling.py"
+                ))
+                .arg(path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "external color check failed for bd{bd}");
+        }
+    }
+
+    #[test]
+    fn aom_malformed_knobs_never_fall_back_to_defaults() {
+        for (key, value) in [("bd", Value::from("10")), ("speed", Value::from(-1))] {
+            let k = knobs(&[("backend", Value::from("aom-rs")), (key, value)]);
+            let err = encode(CodecKind::Zenavif, &source(32, 32), 60.0, &k).unwrap_err();
+            assert!(err.to_string().contains(key));
+        }
+        let k = knobs(&[("bd", Value::from(10))]);
+        assert!(reject_unknown_knobs(CodecKind::Zenavif, &k).is_err());
     }
 
     /// Bit replication must hit the endpoints exactly, and must be the

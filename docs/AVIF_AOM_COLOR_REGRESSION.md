@@ -2,13 +2,11 @@
 
 Tracking: [zenmetrics #112](https://github.com/imazen/zenmetrics/issues/112).
 
-The SDR `aom-rs` sweep arm converts RGB to **full-range BT.601 YCbCr**, but
-its oracle-bootstrap sequence OBU declares limited range and omits the color
-description. The AVIF container is separately tagged BT.709/sRGB/BT.601/full.
-The input conversion, bootstrap copy, and container-only declarations remain
-in `crates/zenmetrics-cli/src/sweep/encode.rs` at `2fb351fe`.
-This is an encode-wrapper finding; it does not establish a general defect in
-the standalone zenav1-aom encoder.
+At `2fb351fe`, the SDR `aom-rs` sweep wrapper converted RGB to full-range
+BT.601 YCbCr and copied the bootstrap sequence header with limited range
+and unspecified color. The wrapper separately requested full-range
+BT.709/sRGB/BT.601 in the AVIF container. See
+`crates/zenmetrics-cli/src/sweep/encode.rs`.
 
 The retained 256×256 speed-8 q100 AOM witness was reproduced on 2026-11-07
 with FFmpeg/ffprobe 8.0.1. It declares `color_range=tv`, with no reported
@@ -56,20 +54,24 @@ it is not automatically run against an absent private fixture in CI. Missing
 inputs, tools, bad checksums, invalid streams and decode failures are errors,
 never successful skips. The test runner accepts sub-1MP SDR AV1 images.
 
-## Acceptance for a repair
+## Fresh encodes
 
-Run the **same tests**, without the historical checksum, on newly generated
-AOM sweep output (including the witnessed settings):
+With the pinned siblings and the AOM reference submodule initialized, run
+the sweep entry point test with Python 3, ffprobe and FFmpeg on PATH.
 
 ```sh
-just avif-color-regression /path/to/fresh-aom-q100.avif
+cargo test --locked -p zenmetrics-cli --lib --no-default-features \
+  --features png,sweep,avif-aom fresh_sdr_color_matches_in_av1_and_avif
 ```
 
-Both tests must pass. Preserve the historical blob and its failing result.
-Add the gate to the fresh-encode validation path when repairing the wrapper;
-then retain correctly signaled encodes and recompute quality/feature sidecars
-under their new content hashes. Do not relabel historical quality scores as
-repaired, and do not remove the existing payload-parity checks.
+The test encodes a 256×256 gradient at speed 8 and quality 100 at each of
+8, 10 and 12 bits. It checks the AV1 sequence header and container NCLX
+separately, then runs both external checks on each fresh file. For another
+source, run `just avif-color-regression /path/to/fresh.avif`.
 
-This change supplies reproduction/acceptance tests, **not a production fix**.
-The separate s8 oracle-payload divergence is not explained by this finding.
+The wrapper checks frame payload parity before rewriting the sequence
+header. The original header must round-trip byte for byte with the AV1
+header writer. The muxer then checks for conflicting color declarations.
+
+Preserve the historical blobs. Use new content hashes and recompute quality
+scores and feature sidecars before including corrected encodes in training.
