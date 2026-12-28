@@ -2914,7 +2914,7 @@ fn total_vram_bytes() -> Option<u64> {
             saw_any = true;
         }
     }
-    saw_any.then(|| total_mib.saturating_mul(1024 * 1024))
+    saw_any.then_some(total_mib.saturating_mul(1024 * 1024))
 }
 
 /// This box's admission budget for the chunked path: **RAM budget = 75 % of physical RAM** (leaves
