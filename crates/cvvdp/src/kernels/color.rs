@@ -193,6 +193,21 @@ pub fn display_encoded_to_dkl_scalar(
     vb: f32,
     display: crate::params::DisplayModel,
 ) -> (f32, f32, f32) {
+    let (lr, lg, lb) = encoded_to_cd_m2(vr, vg, vb, display);
+    linear_rgb_to_dkl(lr, lg, lb, display)
+}
+
+/// Convert display-encoded `(vr, vg, vb)` to emitted display luminance in
+/// cd/m² (including `y_black + y_refl` and the HLG system OOTF when
+/// `display.eotf == Eotf::Hlg`).
+#[inline]
+#[must_use]
+pub(crate) fn encoded_to_cd_m2(
+    vr: f32,
+    vg: f32,
+    vb: f32,
+    display: crate::params::DisplayModel,
+) -> (f32, f32, f32) {
     let (mut lr, mut lg, mut lb) = (
         display
             .eotf
@@ -204,9 +219,8 @@ pub fn display_encoded_to_dkl_scalar(
             .eotf
             .forward(vb, display.y_peak, display.y_black, display.y_refl),
     );
-
     apply_hlg_ootf(&mut lr, &mut lg, &mut lb, display);
-    linear_rgb_to_dkl(lr, lg, lb, display)
+    (lr, lg, lb)
 }
 
 /// HLG per-RGB-triple system OOTF (`Y_s^(gamma-1)` factor). Shared
