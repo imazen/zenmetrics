@@ -747,3 +747,421 @@ fn margarine_named_set_and_skip_scores_preserve_bit_exact_diffmap() {
         ErrorKind::InvalidConfig
     );
 }
+
+#[test]
+fn margarine_sdr_wide_gamut_and_rgb16_match_zenpixels_convert_and_fail_closed() {
+    use zenpixels_convert::{ConvertExt, ConvertPolicy};
+
+    let (w, h) = (32usize, 24usize);
+    let n = w * h;
+    let mk_u8 = |bias: i32| -> Vec<u8> {
+        let mut out = Vec::with_capacity(n * 3);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 7 + y * 5 + 30) as i32 + bias).clamp(0, 255) as u8;
+                let g = ((x * 3 + y * 9 + 60) as i32 - bias / 2).clamp(0, 255) as u8;
+                let b = ((x * 11 + y * 4 + 20) as i32 + bias / 3).clamp(0, 255) as u8;
+                out.extend_from_slice(&[r, g, b]);
+            }
+        }
+        out
+    };
+    let mk_u16 = |bias: i32| -> Vec<u16> {
+        let mut out = Vec::with_capacity(n * 3);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 1800 + y * 1300 + 8000) as i32 + bias).clamp(0, 65535) as u16;
+                let g = ((x * 900 + y * 2200 + 14000) as i32 - bias / 2).clamp(0, 65535) as u16;
+                let b = ((x * 2600 + y * 1000 + 6000) as i32 + bias / 3).clamp(0, 65535) as u16;
+                out.extend_from_slice(&[r, g, b]);
+            }
+        }
+        out
+    };
+    let mk_f32 = |bias: f32| -> Vec<f32> {
+        let mut out = Vec::with_capacity(n * 3);
+        for y in 0..h {
+            for x in 0..w {
+                let r = (((x * 7 + y * 5) as f32 / 360.0) + 0.15 + bias).clamp(0.0, 1.0);
+                let g = (((x * 3 + y * 9) as f32 / 360.0) + 0.22 - bias * 0.5).clamp(0.0, 1.0);
+                let b = (((x * 11 + y * 4) as f32 / 460.0) + 0.10 + bias * 0.3).clamp(0.0, 1.0);
+                out.extend_from_slice(&[r, g, b]);
+            }
+        }
+        out
+    };
+    let u16_bytes = |v: &[u16]| -> Vec<u8> { v.iter().flat_map(|x| x.to_ne_bytes()).collect() };
+    let f32_bytes = |v: &[f32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_ne_bytes()).collect() };
+    let to_planes = |v: &[f32]| -> [Vec<f32>; 3] {
+        let mut ps = [
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+            Vec::with_capacity(n),
+        ];
+        for px in v.as_chunks::<3>().0 {
+            ps[0].push(px[0]);
+            ps[1].push(px[1]);
+            ps[2].push(px[2]);
+        }
+        ps
+    };
+    let policy = ConvertPolicy::working_linear();
+    let mut metric = MargarineMetric::default();
+
+    let assert_oracle_parity = |m: &mut MargarineMetric,
+                                label: &str,
+                                ref_view: &PixelView<'_>,
+                                cand_view: &PixelView<'_>| {
+        let ref_lin = ref_view
+            .convert_to(&formats::RGBF32_LINEAR, &policy)
+            .unwrap();
+        let cand_lin = cand_view
+            .convert_to(&formats::RGBF32_LINEAR, &policy)
+            .unwrap();
+        let rf = FrameView::Packed(ref_view.clone());
+        let cf = FrameView::Packed(cand_view.clone());
+        let expected = api::score(
+            m,
+            &FrameView::Packed(ref_lin.as_view()),
+            &FrameView::Packed(cand_lin.as_view()),
+            EvalOpts::new(),
+        )
+        .unwrap();
+        let got = api::score(m, &rf, &cf, EvalOpts::new()).unwrap();
+        for (e, g) in expected.scores().zip(got.scores()) {
+            let tol = 2e-4 * e.value.abs().max(1.0);
+            assert!(
+                (e.value - g.value).abs() <= tol,
+                "{label} {}: got={} vs zenpixels-convert oracle={}",
+                e.spec.key(),
+                g.value,
+                e.value
+            );
+        }
+        // Resource planning admits the same format and reports non-zero scratch.
+        let plan = m
+            .plan_resources(&ResourceQuery::new(FrameSpec::from_frame(&rf)))
+            .unwrap();
+        assert!(plan.eval_scratch().host().estimate_bytes().unwrap() > 0);
+        // WarmReference + PrepareRegion agree with cold evaluation.
+        let mut warm = m.warm_reference(&rf, EvalOpts::new()).unwrap();
+        assert_eq!(
+            values(&warm.evaluate(&cf, EvalOpts::new()).unwrap()),
+            values(&got)
+        );
+        let region = PixelRect::new(4, 4, 16, 12);
+        let mut reg = warm.warm_region(region, EvalOpts::new()).unwrap();
+        let crop_cf = cf.crop(region).unwrap();
+        let reg_got = reg.evaluate(&crop_cf, EvalOpts::new()).unwrap();
+        let reg_oracle = m
+            .warm_reference(&FrameView::Packed(ref_lin.as_view()), EvalOpts::new())
+            .unwrap()
+            .warm_region(region, EvalOpts::new())
+            .unwrap()
+            .evaluate(
+                &FrameView::Packed(cand_lin.as_view()).crop(region).unwrap(),
+                EvalOpts::new(),
+            )
+            .unwrap();
+        for (e, g) in reg_oracle.scores().zip(reg_got.scores()) {
+            let tol = 2e-4 * e.value.abs().max(1.0);
+            assert!(
+                (e.value - g.value).abs() <= tol,
+                "{label} region {}: got={} vs oracle={}",
+                e.spec.key(),
+                g.value,
+                e.value
+            );
+        }
+    };
+
+    let r8 = mk_u8(0);
+    let d8 = mk_u8(12);
+    let r16 = mk_u16(0);
+    let d16 = mk_u16(1800);
+    let rf32 = mk_f32(0.0);
+    let df32 = mk_f32(0.06);
+
+    for (pname, prim) in [
+        ("bt709", Primaries::Bt709),
+        ("p3", Primaries::DisplayP3),
+        ("bt2020", Primaries::Bt2020),
+    ] {
+        let cs_srgb = ColorSpace::rgb(prim, Transfer::Srgb, SignalRange::Full, AlphaMode::None, None);
+        let cs_lin = ColorSpace::rgb(
+            prim,
+            Transfer::Linear,
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        );
+        let f_u8 = PixelFormat::new(SampleLayout::RGB8, cs_srgb.clone()).unwrap();
+        let f_u16 = PixelFormat::new(SampleLayout::RGB16, cs_srgb.clone()).unwrap();
+        let f_f32s = PixelFormat::new(SampleLayout::RGBF32, cs_srgb).unwrap();
+        let f_f32l = PixelFormat::new(SampleLayout::RGBF32, cs_lin.clone()).unwrap();
+
+        let rb8 = PixelBuf::from_bytes(r8.clone(), w as u32, h as u32, f_u8.clone()).unwrap();
+        let db8 = PixelBuf::from_bytes(d8.clone(), w as u32, h as u32, f_u8).unwrap();
+        assert_oracle_parity(&mut metric, &format!("{pname}_rgb8"), &rb8.as_view(), &db8.as_view());
+
+        let rb16 = PixelBuf::from_bytes(u16_bytes(&r16), w as u32, h as u32, f_u16.clone()).unwrap();
+        let db16 = PixelBuf::from_bytes(u16_bytes(&d16), w as u32, h as u32, f_u16).unwrap();
+        assert_oracle_parity(&mut metric, &format!("{pname}_rgb16"), &rb16.as_view(), &db16.as_view());
+
+        let rbs = PixelBuf::from_bytes(f32_bytes(&rf32), w as u32, h as u32, f_f32s.clone()).unwrap();
+        let dbs = PixelBuf::from_bytes(f32_bytes(&df32), w as u32, h as u32, f_f32s).unwrap();
+        assert_oracle_parity(&mut metric, &format!("{pname}_rgbf32_srgb"), &rbs.as_view(), &dbs.as_view());
+
+        let rbl = PixelBuf::from_bytes(f32_bytes(&rf32), w as u32, h as u32, f_f32l.clone()).unwrap();
+        let dbl = PixelBuf::from_bytes(f32_bytes(&df32), w as u32, h as u32, f_f32l).unwrap();
+        assert_oracle_parity(&mut metric, &format!("{pname}_rgbf32_lin"), &rbl.as_view(), &dbl.as_view());
+
+        // Strided planar F32 Linear matches packed RGBF32 Linear bit-for-bit.
+        let r_ps = to_planes(&rf32);
+        let d_ps = to_planes(&df32);
+        let pad_planes = |ps: &[Vec<f32>; 3]| -> [Vec<f32>; 3] {
+            core::array::from_fn(|c| {
+                let stride = w + c + 1;
+                let mut buf = vec![f32::NAN; stride * h];
+                for y in 0..h {
+                    buf[y * stride..y * stride + w].copy_from_slice(&ps[c][y * w..(y + 1) * w]);
+                }
+                buf
+            })
+        };
+        let rp = pad_planes(&r_ps);
+        let dp = pad_planes(&d_ps);
+        fn mk_pv(ps: &[Vec<f32>; 3], w: usize, h: usize) -> [PlaneView<'_>; 3] {
+            [0, 1, 2].map(|c| {
+                PlaneView::from_samples_strided(
+                    &ps[c],
+                    w as u32,
+                    h as u32,
+                    SampleStride(w + c + 1),
+                    PlaneFormat::new(
+                        [PlaneRole::R, PlaneRole::G, PlaneRole::B][c],
+                        SampleType::F32,
+                    ),
+                )
+                .unwrap()
+            })
+        }
+        let r_pv = mk_pv(&rp, w, h);
+        let d_pv = mk_pv(&dp, w, h);
+        let r_pf = FrameView::Planar(
+            PlanarView::new(w as u32, h as u32, &r_pv)
+                .unwrap()
+                .with_color(cs_lin.clone()),
+        );
+        let d_pf = FrameView::Planar(
+            PlanarView::new(w as u32, h as u32, &d_pv)
+                .unwrap()
+                .with_color(cs_lin),
+        );
+        let packed_out = api::score(
+            &mut metric,
+            &FrameView::Packed(rbl.as_view()),
+            &FrameView::Packed(dbl.as_view()),
+            EvalOpts::new(),
+        )
+        .unwrap();
+        let planar_out = api::score(&mut metric, &r_pf, &d_pf, EvalOpts::new()).unwrap();
+        assert_eq!(values(&planar_out), values(&packed_out), "{pname} planar vs packed");
+    }
+
+    // Wide-gamut Display P3 must NOT silently relabel as BT.709.
+    let bt709_r8 =
+        PixelBuf::from_bytes(r8.clone(), w as u32, h as u32, formats::RGB8_SRGB.clone()).unwrap();
+    let bt709_d8 =
+        PixelBuf::from_bytes(d8.clone(), w as u32, h as u32, formats::RGB8_SRGB.clone()).unwrap();
+    let p3_fmt = PixelFormat::new(
+        SampleLayout::RGB8,
+        ColorSpace::rgb(
+            Primaries::DisplayP3,
+            Transfer::Srgb,
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        ),
+    )
+    .unwrap();
+    let p3_r8 = PixelBuf::from_bytes(r8, w as u32, h as u32, p3_fmt.clone()).unwrap();
+    let p3_d8 = PixelBuf::from_bytes(d8, w as u32, h as u32, p3_fmt).unwrap();
+    let s_709 = api::score(
+        &mut metric,
+        &FrameView::Packed(bt709_r8.as_view()),
+        &FrameView::Packed(bt709_d8.as_view()),
+        EvalOpts::new(),
+    )
+    .unwrap()
+    .primary_score()
+    .unwrap()
+    .value;
+    let s_p3 = api::score(
+        &mut metric,
+        &FrameView::Packed(p3_r8.as_view()),
+        &FrameView::Packed(p3_d8.as_view()),
+        EvalOpts::new(),
+    )
+    .unwrap()
+    .primary_score()
+    .unwrap()
+    .value;
+    assert!(
+        (s_709 - s_p3).abs() > 1e-4,
+        "Display P3 must differ from BT.709: 709={s_709} p3={s_p3}"
+    );
+
+    // Finite gamut overflow (3.0e38 * 1.66 -> +inf) must fail InvalidInput on packed & planar.
+    let mut ov = rf32.clone();
+    ov[3] = 3.0e38;
+    let bt2020_lin = ColorSpace::rgb(
+        Primaries::Bt2020,
+        Transfer::Linear,
+        SignalRange::Full,
+        AlphaMode::None,
+        None,
+    );
+    let f_2020_lin = PixelFormat::new(SampleLayout::RGBF32, bt2020_lin.clone()).unwrap();
+    let ok_2020 = PixelBuf::from_bytes(f32_bytes(&rf32), w as u32, h as u32, f_2020_lin.clone()).unwrap();
+    let ov_2020 = PixelBuf::from_bytes(f32_bytes(&ov), w as u32, h as u32, f_2020_lin).unwrap();
+    assert_eq!(
+        kind(api::score(
+            &mut metric,
+            &FrameView::Packed(ok_2020.as_view()),
+            &FrameView::Packed(ov_2020.as_view()),
+            EvalOpts::new(),
+        )),
+        ErrorKind::InvalidInput
+    );
+    let ok_ps = to_planes(&rf32);
+    let ov_ps = to_planes(&ov);
+    fn mk_tight(ps: &[Vec<f32>; 3], w: usize, h: usize) -> [PlaneView<'_>; 3] {
+        [0, 1, 2].map(|c| {
+            PlaneView::from_samples(
+                &ps[c],
+                w as u32,
+                h as u32,
+                PlaneFormat::new(
+                    [PlaneRole::R, PlaneRole::G, PlaneRole::B][c],
+                    SampleType::F32,
+                ),
+            )
+            .unwrap()
+        })
+    }
+    let ok_pv = mk_tight(&ok_ps, w, h);
+    let ov_pv = mk_tight(&ov_ps, w, h);
+    assert_eq!(
+        kind(api::score(
+            &mut metric,
+            &FrameView::Planar(
+                PlanarView::new(w as u32, h as u32, &ok_pv)
+                    .unwrap()
+                    .with_color(bt2020_lin.clone()),
+            ),
+            &FrameView::Planar(
+                PlanarView::new(w as u32, h as u32, &ov_pv)
+                    .unwrap()
+                    .with_color(bt2020_lin),
+            ),
+            EvalOpts::new(),
+        )),
+        ErrorKind::InvalidInput
+    );
+
+    // Fail-closed checks: PQ, HLG, HDR metadata, diffuse_white, alpha, narrow range, unknown primaries, orientation.
+    let assert_unsupported = |m: &mut MargarineMetric, f: &FrameView<'_>, label: &str| {
+        assert_eq!(
+            kind(m.evaluate(f, f, EvalOpts::new())),
+            ErrorKind::UnsupportedInput,
+            "{label} evaluate"
+        );
+        assert_eq!(
+            api::score(m, f, f, EvalOpts::new())
+                .err()
+                .unwrap()
+                .error()
+                .kind(),
+            ErrorKind::UnsupportedInput,
+            "{label} api::score"
+        );
+        assert_eq!(
+            kind(m.plan_resources(&ResourceQuery::new(FrameSpec::from_frame(f)))),
+            ErrorKind::UnsupportedInput,
+            "{label} plan"
+        );
+    };
+    let mk_buf = |layout: SampleLayout, cs: ColorSpace| {
+        PixelBuf::new(w as u32, h as u32, PixelFormat::new(layout, cs).unwrap()).unwrap()
+    };
+    let pq = mk_buf(
+        SampleLayout::RGB16,
+        ColorSpace::rgb(Primaries::Bt2020, Transfer::Pq, SignalRange::Full, AlphaMode::None, None),
+    );
+    let hlg = mk_buf(
+        SampleLayout::RGB16,
+        ColorSpace::rgb(
+            Primaries::Bt2020,
+            Transfer::Hlg(HlgMode::Scene),
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        ),
+    );
+    let with_dw = mk_buf(
+        SampleLayout::RGBF32,
+        ColorSpace::rgb(
+            Primaries::Bt709,
+            Transfer::Linear,
+            SignalRange::Full,
+            AlphaMode::None,
+            Some(DiffuseWhite::BT2408),
+        ),
+    );
+    let with_alpha = mk_buf(
+        SampleLayout::RGBA8,
+        ColorSpace::rgb(
+            Primaries::DisplayP3,
+            Transfer::Srgb,
+            SignalRange::Full,
+            AlphaMode::Opaque,
+            None,
+        ),
+    );
+    let narrow = mk_buf(
+        SampleLayout::RGB8,
+        ColorSpace::rgb(
+            Primaries::DisplayP3,
+            Transfer::Srgb,
+            SignalRange::Narrow,
+            AlphaMode::None,
+            None,
+        ),
+    );
+    let unknown_p = mk_buf(
+        SampleLayout::RGB8,
+        ColorSpace::rgb(
+            Primaries::Unknown,
+            Transfer::Srgb,
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        ),
+    );
+    let hdr_meta = HdrMetadata::new(Some(ContentLightLevel::new(1000, 400)), None);
+    let with_hdr = bt709_r8.clone().with_hdr(hdr_meta);
+    let rotated = bt709_r8.with_orientation(Orientation::Rotate90);
+    for (buf, label) in [
+        (&pq, "pq"),
+        (&hlg, "hlg"),
+        (&with_dw, "diffuse_white"),
+        (&with_alpha, "alpha"),
+        (&narrow, "narrow"),
+        (&unknown_p, "unknown_primaries"),
+        (&with_hdr, "hdr_metadata"),
+        (&rotated, "orientation"),
+    ] {
+        assert_unsupported(&mut metric, &FrameView::Packed(buf.as_view()), label);
+    }
+}

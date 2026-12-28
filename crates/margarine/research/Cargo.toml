@@ -54,7 +54,7 @@ stable-peak = ["reference-regions"]
 [dependencies]
 how-far = { version = "0.1.0", default-features = false, optional = true }
 bytemuck = { version = "1.25.2", optional = true }
-zenpsy-api = { optional = true, version = "0.1.0", default-features = false, features = ["implementer-helpers"] }
+zenpsy-api = { optional = true, version = "0.1.2", default-features = false, features = ["implementer-helpers"] }
 butteraugli = { optional = true, git = "https://github.com/imazen/butteraugli", rev = "13c49cbcab6e2b2bb65f60e3cb28344463bacbf7", default-features = false, features = ["internals"] }
 margarine = { path = "..", default-features = false, features = ["jxl-rdo"], optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "bmp"], optional = true }
