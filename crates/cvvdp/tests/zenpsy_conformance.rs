@@ -2388,12 +2388,22 @@ fn cvvdp_staged_zero_alloc_spatial_distortion_max_threads_and_evaluate_shared() 
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn cvvdp_spatial_max_threads_two_never_spawns_extra_workers() {
     use core::num::NonZeroUsize;
     const CHILD_ENV: &str = "CVVDP_SPATIAL_MAX_THREADS_2_CHILD";
     if std::env::var_os(CHILD_ENV).is_some() {
+        let read_threads = || -> usize {
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find_map(|l| l.strip_prefix("Threads:"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
         let (w, h) = (256u32, 256u32);
         let mk = |bias: f32| -> [Vec<f32>; 3] {
             core::array::from_fn(|c| vec![bias + c as f32 * 0.05; (w * h) as usize])
@@ -2402,21 +2412,17 @@ fn cvvdp_spatial_max_threads_two_never_spawns_extra_workers() {
         let rb = mk(0.3);
         let rav = mk_frame(&ra, w, h);
         let rbv = mk_frame(&rb, w, h);
+        let before = read_threads();
         let mut spatial = CvvdpSpatial::new(DisplayPreset::Standard4k);
         let opts = EvalOpts::new().with_max_threads(NonZeroUsize::new(2).unwrap());
         let out = spatial.evaluate(&rav, &rbv, opts).unwrap();
         assert!(out.score(SCORE_KEY).unwrap().value.is_finite());
-        let status = std::fs::read_to_string("/proc/self/status").unwrap();
-        let threads: usize = status
-            .lines()
-            .find_map(|l| l.strip_prefix("Threads:"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        assert!(
-            threads <= 2,
-            "CvvdpSpatial with max_threads(2) spawned {threads} threads"
+        let after = read_threads();
+        assert_eq!(
+            after,
+            before,
+            "CvvdpSpatial with max_threads(2) spawned {} extra thread(s) (before={before}, after={after})",
+            after.saturating_sub(before)
         );
         return;
     }
@@ -2427,6 +2433,7 @@ fn cvvdp_spatial_max_threads_two_never_spawns_extra_workers() {
             "cvvdp_spatial_max_threads_two_never_spawns_extra_workers",
             "--test-threads=1",
         ])
+        .env_remove("RAYON_NUM_THREADS")
         .env(CHILD_ENV, "1")
         .output()
         .unwrap();

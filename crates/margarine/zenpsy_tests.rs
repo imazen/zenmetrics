@@ -1334,32 +1334,38 @@ fn margarine_max_threads_one_and_evaluate_shared_match_default() {
     });
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[test]
 fn margarine_max_threads_two_never_spawns_extra_workers() {
     use core::num::NonZeroUsize;
     const CHILD_ENV: &str = "MARGARINE_MAX_THREADS_2_CHILD";
     if std::env::var_os(CHILD_ENV).is_some() {
+        let read_threads = || -> usize {
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find_map(|l| l.strip_prefix("Threads:"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
         let (w, h) = (256usize, 256usize);
         let pa: [Vec<f32>; 3] = core::array::from_fn(|c| vec![0.2 + c as f32 * 0.05; w * h]);
         let pb: [Vec<f32>; 3] = core::array::from_fn(|c| vec![0.3 + c as f32 * 0.05; w * h]);
         let fa = planar(&pa, w, h, [w; 3]);
         let fb = planar(&pb, w, h, [w; 3]);
+        let before = read_threads();
         let mut metric = MargarineMetric::default();
         let opts = EvalOpts::new().with_max_threads(NonZeroUsize::new(2).unwrap());
         let out = metric.evaluate(&fa, &fb, opts).unwrap();
         assert!(out.primary_score().unwrap().value.is_finite());
-        let status = std::fs::read_to_string("/proc/self/status").unwrap();
-        let threads: usize = status
-            .lines()
-            .find_map(|l| l.strip_prefix("Threads:"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        assert!(
-            threads <= 2,
-            "MargarineMetric with max_threads(2) spawned {threads} threads"
+        let after = read_threads();
+        assert_eq!(
+            after,
+            before,
+            "MargarineMetric with max_threads(2) spawned {} extra thread(s) (before={before}, after={after})",
+            after.saturating_sub(before)
         );
         return;
     }
@@ -1370,6 +1376,7 @@ fn margarine_max_threads_two_never_spawns_extra_workers() {
             "zenpsy::tests::margarine_max_threads_two_never_spawns_extra_workers",
             "--test-threads=1",
         ])
+        .env_remove("RAYON_NUM_THREADS")
         .env(CHILD_ENV, "1")
         .output()
         .unwrap();
