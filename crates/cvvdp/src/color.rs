@@ -555,9 +555,9 @@ pub(crate) fn linear_planes_to_dkl_planar(
 /// Convert independently-strided planar linear-RGB (`[R, G, B]`) into
 /// contiguous DKL planes without copying source planes.
 #[cfg(feature = "zenpsy")]
-pub(crate) fn strided_planes_to_dkl_planar(
+pub(crate) fn strided_planes_to_dkl_planar_with(
     planes: crate::incremental::StridedPlanes<'_>,
-    display: DisplayModel,
+    dkl: crate::incremental::DklInput,
     out_a: &mut Vec<f32>,
     out_rg: &mut Vec<f32>,
     out_vy: &mut Vec<f32>,
@@ -568,61 +568,34 @@ pub(crate) fn strided_planes_to_dkl_planar(
     out_a.resize(n, 0.0);
     out_rg.resize(n, 0.0);
     out_vy.resize(n, 0.0);
-    if matches!(display.primaries, Primaries::Bt709) {
-        let m = display.primaries.linear_rgb_to_dkl();
-        let s = display.y_peak - display.y_black;
-        let bias = display.y_black + display.y_refl;
-        crate::par::map3_rows(
-            &mut out_a[..n],
-            &mut out_rg[..n],
-            &mut out_vy[..n],
-            width,
-            |y0, oa, org, ovy| {
-                let rows = oa.len() / width;
-                for yl in 0..rows {
-                    let y = y0 + yl;
-                    let r = planes.row(0, y);
-                    let g = planes.row(1, y);
-                    let b = planes.row(2, y);
-                    let dst_row = yl * width;
-                    for x in 0..width {
-                        let lr = s * r[x] + bias;
-                        let lg = s * g[x] + bias;
-                        let lb = s * b[x] + bias;
-                        let i = dst_row + x;
-                        oa[i] = m[0][0] * lr + m[0][1] * lg + m[0][2] * lb;
-                        org[i] = m[1][0] * lr + m[1][1] * lg + m[1][2] * lb;
-                        ovy[i] = m[2][0] * lr + m[2][1] * lg + m[2][2] * lb;
-                    }
+    let m = dkl.matrix;
+    let s = dkl.scale;
+    let bias = dkl.bias;
+    crate::par::map3_rows(
+        &mut out_a[..n],
+        &mut out_rg[..n],
+        &mut out_vy[..n],
+        width,
+        |y0, oa, org, ovy| {
+            let rows = oa.len() / width;
+            for yl in 0..rows {
+                let y = y0 + yl;
+                let r = planes.row(0, y);
+                let g = planes.row(1, y);
+                let b = planes.row(2, y);
+                let dst_row = yl * width;
+                for x in 0..width {
+                    let lr = s * r[x] + bias;
+                    let lg = s * g[x] + bias;
+                    let lb = s * b[x] + bias;
+                    let i = dst_row + x;
+                    oa[i] = m[0][0] * lr + m[0][1] * lg + m[0][2] * lb;
+                    org[i] = m[1][0] * lr + m[1][1] * lg + m[1][2] * lb;
+                    ovy[i] = m[2][0] * lr + m[2][1] * lg + m[2][2] * lb;
                 }
-            },
-        );
-    } else {
-        crate::par::map3_rows(
-            &mut out_a[..n],
-            &mut out_rg[..n],
-            &mut out_vy[..n],
-            width,
-            |y0, oa, org, ovy| {
-                let rows = oa.len() / width;
-                for yl in 0..rows {
-                    let y = y0 + yl;
-                    let r = planes.row(0, y);
-                    let g = planes.row(1, y);
-                    let b = planes.row(2, y);
-                    let dst_row = yl * width;
-                    for x in 0..width {
-                        let (a, rg, vy) =
-                            display_linear_rgb_to_dkl_scalar(r[x], g[x], b[x], display);
-                        let i = dst_row + x;
-                        oa[i] = a;
-                        org[i] = rg;
-                        ovy[i] = vy;
-                    }
-                }
-            },
-        );
-    }
+            }
+        },
+    );
 }
 
 /// Zero-copy row-wise conversion from an `RGB8_SRGB` `zenpixels::PixelView`

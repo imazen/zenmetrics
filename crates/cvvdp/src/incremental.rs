@@ -1083,6 +1083,15 @@ pub struct IncrementalRef {
     bands: Vec<RefBand>,
 }
 
+/// Linear-RGB/cd/m² → DKL affine transform passed alongside decoded planes.
+#[cfg(feature = "zenpsy")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DklInput {
+    pub(crate) matrix: [[f32; 3]; 3],
+    pub(crate) scale: f32,
+    pub(crate) bias: f32,
+}
+
 impl IncrementalRef {
     /// Precompute a ColorVideoVDP reference from planar linear-RGB `[0, 1]`.
     pub fn new(
@@ -1098,6 +1107,36 @@ impl IncrementalRef {
         geometry: DisplayGeometry,
         reference: StridedPlanes<'_>,
     ) -> Result<Self> {
+        Self::new_strided_impl(
+            display,
+            geometry,
+            reference,
+            display.primaries.linear_rgb_to_dkl(),
+            display.y_peak - display.y_black,
+            display.y_black + display.y_refl,
+        )
+    }
+
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn new_strided_with_dkl(
+        display: DisplayModel,
+        geometry: DisplayGeometry,
+        reference: StridedPlanes<'_>,
+        dkl: DklInput,
+    ) -> Result<Self> {
+        Self::new_strided_impl(
+            display, geometry, reference, dkl.matrix, dkl.scale, dkl.bias,
+        )
+    }
+
+    fn new_strided_impl(
+        display: DisplayModel,
+        geometry: DisplayGeometry,
+        reference: StridedPlanes<'_>,
+        dkl_matrix: [[f32; 3]; 3],
+        dkl_scale: f32,
+        dkl_bias: f32,
+    ) -> Result<Self> {
         let width = reference.width();
         let height = reference.height();
         let ppd = geometry.pixels_per_degree();
@@ -1107,10 +1146,6 @@ impl IncrementalRef {
             vec![CSF_BASEBAND_RHO]
         };
         let n_levels = freqs.len();
-
-        let dkl_matrix = display.primaries.linear_rgb_to_dkl();
-        let dkl_scale = display.y_peak - display.y_black;
-        let dkl_bias = display.y_black + display.y_refl;
 
         // Build reference DKL Gaussian pyramid.
         let mut gauss: Vec<([Vec<f32>; 3], usize, usize)> = Vec::with_capacity(n_levels);
@@ -1300,11 +1335,12 @@ impl IncrementalRef {
     }
 
     #[cfg(feature = "zenpsy")]
-    pub(crate) fn from_preset_strided(
+    pub(crate) fn from_preset_strided_with_dkl(
         preset: crate::display::DisplayPreset,
         reference: StridedPlanes<'_>,
+        dkl: DklInput,
     ) -> Result<Self> {
-        Self::new_strided(preset.model(), preset.geometry(), reference)
+        Self::new_strided_with_dkl(preset.model(), preset.geometry(), reference, dkl)
     }
 
     /// Image width in pixels.
@@ -1419,6 +1455,33 @@ impl FrameWorkspace {
         reference: &IncrementalRef,
         candidate: StridedPlanes<'_>,
     ) -> Result<CvvdpScore> {
+        self.compare_strided_impl(
+            reference,
+            candidate,
+            reference.dkl_matrix,
+            reference.dkl_scale,
+            reference.dkl_bias,
+        )
+    }
+
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn compare_strided_with_dkl(
+        &mut self,
+        reference: &IncrementalRef,
+        candidate: StridedPlanes<'_>,
+        dkl: DklInput,
+    ) -> Result<CvvdpScore> {
+        self.compare_strided_impl(reference, candidate, dkl.matrix, dkl.scale, dkl.bias)
+    }
+
+    fn compare_strided_impl(
+        &mut self,
+        reference: &IncrementalRef,
+        candidate: StridedPlanes<'_>,
+        dkl_matrix: [[f32; 3]; 3],
+        dkl_scale: f32,
+        dkl_bias: f32,
+    ) -> Result<CvvdpScore> {
         if candidate.width() != reference.width || candidate.height() != reference.height {
             return Err(Error::DimensionMismatch {
                 expected: reference.width * reference.height * 3,
@@ -1444,9 +1507,9 @@ impl FrameWorkspace {
                 candidate.row(0, y),
                 candidate.row(1, y),
                 candidate.row(2, y),
-                reference.dkl_scale,
-                reference.dkl_bias,
-                &reference.dkl_matrix,
+                dkl_scale,
+                dkl_bias,
+                &dkl_matrix,
                 &mut a[0][off..off + w0],
                 &mut rg[0][off..off + w0],
                 &mut vy[0][off..off + w0],
@@ -1819,6 +1882,31 @@ impl IncrementalState {
         reference: &IncrementalRef,
         initial: StridedPlanes<'_>,
     ) -> Result<Self> {
+        Self::new_strided_impl(
+            reference,
+            initial,
+            reference.dkl_matrix,
+            reference.dkl_scale,
+            reference.dkl_bias,
+        )
+    }
+
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn new_strided_with_dkl(
+        reference: &IncrementalRef,
+        initial: StridedPlanes<'_>,
+        dkl: DklInput,
+    ) -> Result<Self> {
+        Self::new_strided_impl(reference, initial, dkl.matrix, dkl.scale, dkl.bias)
+    }
+
+    fn new_strided_impl(
+        reference: &IncrementalRef,
+        initial: StridedPlanes<'_>,
+        dkl_matrix: [[f32; 3]; 3],
+        dkl_scale: f32,
+        dkl_bias: f32,
+    ) -> Result<Self> {
         if initial.width() != reference.width || initial.height() != reference.height {
             return Err(Error::DimensionMismatch {
                 expected: reference.width * reference.height * 3,
@@ -1863,7 +1951,7 @@ impl IncrementalState {
         };
 
         let full = Rect::full(reference.width, reference.height);
-        state.write_scale0_full(reference, initial, full);
+        state.write_scale0_full_impl(initial, full, dkl_matrix, dkl_scale, dkl_bias);
         state.propagate(reference, full, None);
         Ok(state)
     }
@@ -1958,12 +2046,47 @@ impl IncrementalState {
         )
     }
 
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn update_patch_checkpointed_strided_with_dkl(
+        &mut self,
+        reference: &IncrementalRef,
+        rect: Rect,
+        patch: StridedPlanes<'_>,
+        checkpoint: &mut Checkpoint,
+        dkl: DklInput,
+    ) -> Result<CvvdpScore> {
+        self.update_patch_checkpointed_strided_impl(
+            reference, rect, patch, checkpoint, dkl.matrix, dkl.scale, dkl.bias,
+        )
+    }
+
     pub(crate) fn update_patch_checkpointed_strided(
         &mut self,
         reference: &IncrementalRef,
         rect: Rect,
         patch: StridedPlanes<'_>,
         checkpoint: &mut Checkpoint,
+    ) -> Result<CvvdpScore> {
+        self.update_patch_checkpointed_strided_impl(
+            reference,
+            rect,
+            patch,
+            checkpoint,
+            reference.dkl_matrix,
+            reference.dkl_scale,
+            reference.dkl_bias,
+        )
+    }
+
+    fn update_patch_checkpointed_strided_impl(
+        &mut self,
+        reference: &IncrementalRef,
+        rect: Rect,
+        patch: StridedPlanes<'_>,
+        checkpoint: &mut Checkpoint,
+        dkl_matrix: [[f32; 3]; 3],
+        dkl_scale: f32,
+        dkl_bias: f32,
     ) -> Result<CvvdpScore> {
         let rect = rect.clamp(reference.width, reference.height);
         checkpoint.active = true;
@@ -1981,7 +2104,7 @@ impl IncrementalState {
             });
         }
         self.save_gauss_rect(0, rect, &mut checkpoint.gauss_data);
-        self.write_scale0_patch(reference, rect, patch);
+        self.write_scale0_patch_impl(rect, patch, dkl_matrix, dkl_scale, dkl_bias);
         self.propagate(reference, rect, Some(checkpoint));
         Ok(self.score)
     }
@@ -1996,11 +2119,41 @@ impl IncrementalState {
         self.update_patch_strided(reference, rect, StridedPlanes::Uniform(patch))
     }
 
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn update_patch_strided_with_dkl(
+        &mut self,
+        reference: &IncrementalRef,
+        rect: Rect,
+        patch: StridedPlanes<'_>,
+        dkl: DklInput,
+    ) -> Result<CvvdpScore> {
+        self.update_patch_strided_impl(reference, rect, patch, dkl.matrix, dkl.scale, dkl.bias)
+    }
+
     pub(crate) fn update_patch_strided(
         &mut self,
         reference: &IncrementalRef,
         rect: Rect,
         patch: StridedPlanes<'_>,
+    ) -> Result<CvvdpScore> {
+        self.update_patch_strided_impl(
+            reference,
+            rect,
+            patch,
+            reference.dkl_matrix,
+            reference.dkl_scale,
+            reference.dkl_bias,
+        )
+    }
+
+    fn update_patch_strided_impl(
+        &mut self,
+        reference: &IncrementalRef,
+        rect: Rect,
+        patch: StridedPlanes<'_>,
+        dkl_matrix: [[f32; 3]; 3],
+        dkl_scale: f32,
+        dkl_bias: f32,
     ) -> Result<CvvdpScore> {
         let rect = rect.clamp(reference.width, reference.height);
         if rect.is_empty() {
@@ -2012,7 +2165,7 @@ impl IncrementalState {
                 got: patch.width() * patch.height() * 3,
             });
         }
-        self.write_scale0_patch(reference, rect, patch);
+        self.write_scale0_patch_impl(rect, patch, dkl_matrix, dkl_scale, dkl_bias);
         self.propagate(reference, rect, None);
         Ok(self.score)
     }
@@ -2085,6 +2238,23 @@ impl IncrementalState {
         candidate: StridedPlanes<'_>,
         rect: Rect,
     ) {
+        self.write_scale0_full_impl(
+            candidate,
+            rect,
+            reference.dkl_matrix,
+            reference.dkl_scale,
+            reference.dkl_bias,
+        );
+    }
+
+    fn write_scale0_full_impl(
+        &mut self,
+        candidate: StridedPlanes<'_>,
+        rect: Rect,
+        dkl_matrix: [[f32; 3]; 3],
+        dkl_scale: f32,
+        dkl_bias: f32,
+    ) {
         let w = self.levels[0].w;
         let rw = rect.width();
         let (a, rest) = self.levels[0].gauss.split_at_mut(1);
@@ -2095,9 +2265,9 @@ impl IncrementalState {
                 &candidate.row(0, y)[rect.x0..rect.x1],
                 &candidate.row(1, y)[rect.x0..rect.x1],
                 &candidate.row(2, y)[rect.x0..rect.x1],
-                reference.dkl_scale,
-                reference.dkl_bias,
-                &reference.dkl_matrix,
+                dkl_scale,
+                dkl_bias,
+                &dkl_matrix,
                 &mut a[0][off..off + rw],
                 &mut rg[0][off..off + rw],
                 &mut vy[0][off..off + rw],
@@ -2105,11 +2275,13 @@ impl IncrementalState {
         }
     }
 
-    fn write_scale0_patch(
+    fn write_scale0_patch_impl(
         &mut self,
-        reference: &IncrementalRef,
         rect: Rect,
         patch: StridedPlanes<'_>,
+        dkl_matrix: [[f32; 3]; 3],
+        dkl_scale: f32,
+        dkl_bias: f32,
     ) {
         let w = self.levels[0].w;
         let rw = rect.width();
@@ -2122,9 +2294,9 @@ impl IncrementalState {
                 patch.row(0, dy),
                 patch.row(1, dy),
                 patch.row(2, dy),
-                reference.dkl_scale,
-                reference.dkl_bias,
-                &reference.dkl_matrix,
+                dkl_scale,
+                dkl_bias,
+                &dkl_matrix,
                 &mut a[0][off..off + rw],
                 &mut rg[0][off..off + rw],
                 &mut vy[0][off..off + rw],

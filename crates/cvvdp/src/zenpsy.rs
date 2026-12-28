@@ -7,21 +7,26 @@ pub use zenpsy_api;
 
 use crate::display::DisplayPreset;
 use crate::incremental::{
-    Checkpoint, CvvdpScore, FrameWorkspace, IncrementalRef, IncrementalState, LinearPlanes, Rect,
-    StridedPlanes,
+    Checkpoint, CvvdpScore, DklInput, FrameWorkspace, IncrementalRef, IncrementalState,
+    LinearPlanes, Rect, StridedPlanes,
 };
+use crate::kernels::color::encoded_to_cd_m2;
+use crate::params::{DisplayModel, Eotf, Primaries as CvvdpPrimaries, srgb_eotf_scalar};
 use crate::{Cvvdp as NativeCvvdp, CvvdpParams, Error, PYCVVDP_REFERENCE_VERSION};
 use alloc::vec;
 use alloc::vec::Vec;
-use zenpsy_api::helpers::{self, Assessment, MapData, RgbInput};
-use zenpsy_api::zenpixels::PixelRect;
+use zenpsy_api::helpers::{self, Assessment, MapData};
+use zenpsy_api::zenpixels::{
+    AlphaMode, ColorSpace, HlgMode, Orientation, PixelRect, PlaneFormat, PlaneRole, Primaries,
+    SampleLayout, SampleType, SignalRange, Transfer,
+};
 use zenpsy_api::{
-    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameSpec, FrameView, MapGrid,
-    MapNormalization, MapRequest, MapView, MemoryAmount, MemoryFootprint, Metric, MetricError,
-    MetricId, MetricResult, OperationKind, OutputDelivery, PatchDecision, PatchSession,
-    PreparePatchSession, PrepareReference, ReferenceMemory, ResourcePlan, ResourceQuery,
-    ResultMetricExt, Score, ScoreScale, ScoreSpec, SpatialPooling, StorageKind, WarmReference,
-    fail, validate_standard_rgb_spec,
+    Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameLayoutSpec, FrameSpec,
+    FrameView, MapGrid, MapNormalization, MapRequest, MapView, MemoryAmount, MemoryFootprint,
+    Metric, MetricError, MetricId, MetricResult, OperationKind, OutputDelivery, PatchDecision,
+    PatchSession, PreparePatchSession, PrepareReference, ReferenceMemory, ResourcePlan,
+    ResourceQuery, ResultMetricExt, Score, ScoreScale, ScoreSpec, SpatialPooling, StorageKind,
+    WarmReference, fail,
 };
 
 const FAMILY: &str = "cvvdp";
@@ -185,17 +190,368 @@ enum PlaneSource<'a> {
     Scratch { width: usize, height: usize },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum DecodeMode {
+    SrgbU8,
+    SrgbU16,
+    SrgbF32,
+    LinearPacked,
+    LinearPlanar,
+    HdrLinearPacked(f32),
+    HdrLinearPlanar(f32),
+    PqU8,
+    PqU16,
+    PqF32,
+    HlgU8,
+    HlgU16,
+    HlgF32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AdmittedSpec {
+    mode: DecodeMode,
+    dkl: DklInput,
+    zero_copy_planar: bool,
+}
+
+#[inline]
+fn map_primaries(primaries: Primaries) -> Option<CvvdpPrimaries> {
+    match primaries {
+        Primaries::Bt709 => Some(CvvdpPrimaries::Bt709),
+        Primaries::DisplayP3 => Some(CvvdpPrimaries::DisplayP3),
+        Primaries::Bt2020 => Some(CvvdpPrimaries::Bt2020),
+        _ => None,
+    }
+}
+
+#[inline]
+fn dkl_relative(display: DisplayModel, primaries: CvvdpPrimaries) -> DklInput {
+    DklInput {
+        matrix: primaries.linear_rgb_to_dkl(),
+        scale: display.y_peak - display.y_black,
+        bias: display.y_black + display.y_refl,
+    }
+}
+
+#[inline]
+fn dkl_absolute(primaries: CvvdpPrimaries) -> DklInput {
+    DklInput {
+        matrix: primaries.linear_rgb_to_dkl(),
+        scale: 1.0,
+        bias: 0.0,
+    }
+}
+
+fn classify_planar_color(
+    color: Option<&ColorSpace>,
+    has_hdr: bool,
+    display: DisplayModel,
+) -> MetricResult<AdmittedSpec> {
+    let Some(ColorSpace::Rgb {
+        primaries,
+        transfer: Transfer::Linear,
+        range: SignalRange::Full,
+        alpha: AlphaMode::None,
+        diffuse_white,
+        ..
+    }) = color
+    else {
+        return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+    };
+    let Some(cp) = map_primaries(*primaries) else {
+        return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+    };
+    match (display.eotf, *diffuse_white) {
+        (Eotf::Srgb, None) if !has_hdr => Ok(AdmittedSpec {
+            mode: DecodeMode::LinearPlanar,
+            dkl: dkl_relative(display, cp),
+            zero_copy_planar: true,
+        }),
+        // `Eotf::Linear` presets (`standard_hdr_linear*`) take physical cd/m²
+        // clamped to `[max(0.005, y_black), y_peak] + y_refl` (matching
+        // `Cvvdp::score_f32` / pycvvdp). Require an explicit `DiffuseWhite`
+        // anchor so unanchored SDR linear `[0, 1]` is never silently relabeled
+        // as `1500` or `10000` cd/m².
+        (Eotf::Linear, Some(dw)) => Ok(AdmittedSpec {
+            mode: DecodeMode::HdrLinearPlanar(dw.nits()),
+            dkl: dkl_absolute(cp),
+            zero_copy_planar: false,
+        }),
+        _ => fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY)),
+    }
+}
+
+fn classify_layout(
+    layout: &FrameLayoutSpec,
+    orientation: Orientation,
+    has_hdr: bool,
+    display: DisplayModel,
+) -> MetricResult<AdmittedSpec> {
+    if orientation != Orientation::Identity {
+        return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+    }
+    match layout {
+        FrameLayoutSpec::Packed(fmt) => {
+            let ColorSpace::Rgb {
+                primaries,
+                transfer,
+                range,
+                alpha,
+                diffuse_white,
+                ..
+            } = *fmt.color()
+            else {
+                return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+            };
+            if range != SignalRange::Full || alpha != AlphaMode::None {
+                return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+            }
+            let Some(cp) = map_primaries(primaries) else {
+                return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+            };
+            match (display.eotf, transfer, fmt.layout(), primaries) {
+                (Eotf::Srgb, Transfer::Srgb, SampleLayout::RGB8, _)
+                    if !has_hdr && diffuse_white.is_none() =>
+                {
+                    Ok(AdmittedSpec {
+                        mode: DecodeMode::SrgbU8,
+                        dkl: dkl_relative(display, cp),
+                        zero_copy_planar: false,
+                    })
+                }
+                (Eotf::Srgb, Transfer::Srgb, SampleLayout::RGB16, _)
+                    if !has_hdr && diffuse_white.is_none() =>
+                {
+                    Ok(AdmittedSpec {
+                        mode: DecodeMode::SrgbU16,
+                        dkl: dkl_relative(display, cp),
+                        zero_copy_planar: false,
+                    })
+                }
+                (Eotf::Srgb, Transfer::Srgb, SampleLayout::RGBF32, _)
+                    if !has_hdr && diffuse_white.is_none() =>
+                {
+                    Ok(AdmittedSpec {
+                        mode: DecodeMode::SrgbF32,
+                        dkl: dkl_relative(display, cp),
+                        zero_copy_planar: false,
+                    })
+                }
+                (Eotf::Srgb, Transfer::Linear, SampleLayout::RGBF32, _)
+                    if !has_hdr && diffuse_white.is_none() =>
+                {
+                    Ok(AdmittedSpec {
+                        mode: DecodeMode::LinearPacked,
+                        dkl: dkl_relative(display, cp),
+                        zero_copy_planar: false,
+                    })
+                }
+                // ST 2084 PQ encodes absolute cd/m²; cLLI/mDCV and diffuse_white
+                // metadata do not alter the PQ code-value-to-luminance curve.
+                (Eotf::Pq, Transfer::Pq, SampleLayout::RGB8, _) => Ok(AdmittedSpec {
+                    mode: DecodeMode::PqU8,
+                    dkl: dkl_absolute(cp),
+                    zero_copy_planar: false,
+                }),
+                (Eotf::Pq, Transfer::Pq, SampleLayout::RGB16, _) => Ok(AdmittedSpec {
+                    mode: DecodeMode::PqU16,
+                    dkl: dkl_absolute(cp),
+                    zero_copy_planar: false,
+                }),
+                (Eotf::Pq, Transfer::Pq, SampleLayout::RGBF32, _) => Ok(AdmittedSpec {
+                    mode: DecodeMode::PqF32,
+                    dkl: dkl_absolute(cp),
+                    zero_copy_planar: false,
+                }),
+                // `kernels::color::apply_hlg_ootf` uses BT.2020 luminance weights
+                // `(0.2627, 0.6780, 0.0593)`, so admit BT.2020 scene-referred HLG only.
+                (
+                    Eotf::Hlg,
+                    Transfer::Hlg(HlgMode::Scene),
+                    SampleLayout::RGB8,
+                    Primaries::Bt2020,
+                ) if diffuse_white.is_none() => Ok(AdmittedSpec {
+                    mode: DecodeMode::HlgU8,
+                    dkl: dkl_absolute(cp),
+                    zero_copy_planar: false,
+                }),
+                (
+                    Eotf::Hlg,
+                    Transfer::Hlg(HlgMode::Scene),
+                    SampleLayout::RGB16,
+                    Primaries::Bt2020,
+                ) if diffuse_white.is_none() => Ok(AdmittedSpec {
+                    mode: DecodeMode::HlgU16,
+                    dkl: dkl_absolute(cp),
+                    zero_copy_planar: false,
+                }),
+                (
+                    Eotf::Hlg,
+                    Transfer::Hlg(HlgMode::Scene),
+                    SampleLayout::RGBF32,
+                    Primaries::Bt2020,
+                ) if diffuse_white.is_none() => Ok(AdmittedSpec {
+                    mode: DecodeMode::HlgF32,
+                    dkl: dkl_absolute(cp),
+                    zero_copy_planar: false,
+                }),
+                // `Eotf::Linear` presets take physical cd/m²; require explicit
+                // `DiffuseWhite` anchor (e.g. `DiffuseWhite::BT2408` = 203 nits,
+                // or `DiffuseWhite::new(1.0)` for pre-scaled cd/m²).
+                (Eotf::Linear, Transfer::Linear, SampleLayout::RGBF32, _) => {
+                    let Some(dw) = diffuse_white else {
+                        return fail(
+                            MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY),
+                        );
+                    };
+                    Ok(AdmittedSpec {
+                        mode: DecodeMode::HdrLinearPacked(dw.nits()),
+                        dkl: dkl_absolute(cp),
+                        zero_copy_planar: false,
+                    })
+                }
+                _ => fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY)),
+            }
+        }
+        FrameLayoutSpec::Planar(p) => {
+            if p.planes().len() != 3
+                || p.matrix_coefficients().is_some()
+                || p.signal_range().is_some_and(|r| r != SignalRange::Full)
+                || p.alpha_mode().is_some_and(|a| a != AlphaMode::None)
+                || p.planes()[0] != PlaneFormat::new(PlaneRole::R, SampleType::F32)
+                || p.planes()[1] != PlaneFormat::new(PlaneRole::G, SampleType::F32)
+                || p.planes()[2] != PlaneFormat::new(PlaneRole::B, SampleType::F32)
+            {
+                return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+            }
+            classify_planar_color(p.color(), has_hdr, display)
+        }
+        _ => fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY)),
+    }
+}
+
+fn validate_cvvdp_spec(
+    spec: &FrameSpec,
+    min_size: (u32, u32),
+    display: DisplayModel,
+) -> MetricResult<AdmittedSpec> {
+    let (w, h) = spec.size();
+    if w == 0 || h == 0 {
+        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+    }
+    if spec.orientation() != Orientation::Identity {
+        return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+    }
+    let admitted = classify_layout(spec.layout(), spec.orientation(), spec.has_hdr(), display)?;
+    if w < min_size.0 || h < min_size.1 {
+        return fail(MetricError::new(ErrorKind::TooSmall).with_metric(FAMILY));
+    }
+    Ok(admitted)
+}
+
+#[inline]
+fn validate_frame_geometry(frame: &FrameView<'_>, opts: EvalOpts<'_>) -> MetricResult<(u32, u32)> {
+    opts.checkpoint()?;
+    let (w, h) = frame.size();
+    if w == 0 || h == 0 {
+        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+    }
+    if opts
+        .max_pixels()
+        .is_some_and(|cap| u64::from(w) * u64::from(h) > cap)
+    {
+        return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+    }
+    if matches!(opts.map_request(), MapRequest::Named("")) {
+        return fail(MetricError::new(ErrorKind::InvalidConfig).with_metric(FAMILY));
+    }
+    let identity = match frame {
+        FrameView::Packed(p) => p.orientation().is_identity(),
+        FrameView::Planar(p) => p.orientation().is_identity(),
+        _ => return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY)),
+    };
+    if !identity {
+        return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+    }
+    Ok((w, h))
+}
+
+fn classify_frame(
+    frame: &FrameView<'_>,
+    opts: EvalOpts<'_>,
+    min_size: (u32, u32),
+    display: DisplayModel,
+) -> MetricResult<AdmittedSpec> {
+    let (w, h) = validate_frame_geometry(frame, opts)?;
+    let has_hdr = !frame.hdr().is_empty();
+    let admitted = match frame {
+        FrameView::Packed(p) => classify_layout(
+            &FrameLayoutSpec::Packed(p.format().clone()),
+            p.orientation(),
+            has_hdr,
+            display,
+        )?,
+        FrameView::Planar(p) => {
+            if p.planes().len() != 3
+                || p.matrix_coefficients().is_some()
+                || p.effective_range().is_some_and(|r| r != SignalRange::Full)
+                || p.effective_alpha().is_some_and(|a| a != AlphaMode::None)
+                || !p.planes().iter().enumerate().all(|(i, v)| {
+                    v.width() == w
+                        && v.height() == h
+                        && v.format()
+                            == PlaneFormat::new(
+                                [PlaneRole::R, PlaneRole::G, PlaneRole::B][i],
+                                SampleType::F32,
+                            )
+                })
+            {
+                return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+            }
+            classify_planar_color(p.color(), has_hdr, display)?
+        }
+        _ => return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY)),
+    };
+    if w < min_size.0 || h < min_size.1 {
+        return fail(MetricError::new(ErrorKind::TooSmall).with_metric(FAMILY));
+    }
+    Ok(admitted)
+}
+
+#[inline]
+fn read_u16_ne(b: &[u8], off: usize) -> u16 {
+    u16::from_ne_bytes([b[off], b[off + 1]])
+}
+
+#[inline]
+fn read_f32_ne(b: &[u8], off: usize) -> f32 {
+    f32::from_ne_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+#[inline]
+fn linear_max_abs(dkl: DklInput) -> f32 {
+    f32::MAX / (dkl.scale.abs().max(1.0) * 8.0)
+}
+
+#[inline]
+fn all_linear_dkl_safe(slice: &[f32], max_abs: f32) -> bool {
+    all_finite(slice) && slice.iter().all(|v| v.abs() <= max_abs)
+}
+
 fn extract_into_scratch<'a>(
     frame: &FrameView<'a>,
     opts: EvalOpts<'_>,
     min_size: (u32, u32),
+    display: DisplayModel,
     scratch: &mut [Vec<f32>; 3],
-) -> MetricResult<PlaneSource<'a>> {
-    let admitted =
-        helpers::validate_rgb(frame, opts, min_size).map_err(|e| helpers::context(e, FAMILY))?;
+) -> MetricResult<(PlaneSource<'a>, DklInput)> {
+    let admitted = classify_frame(frame, opts, min_size, display)?;
     let (w, h) = frame.size();
     let (w, h) = (w as usize, h as usize);
-    if let RgbInput::LinearPlanar(p) = &admitted {
+    let max_lin = linear_max_abs(admitted.dkl);
+    if admitted.mode == DecodeMode::LinearPlanar
+        && let FrameView::Planar(p) = frame
+    {
         let ps = p.planes();
         if let (Ok(g0), Ok(g1), Ok(g2)) = (
             ps[0].try_sample_grid::<f32>(),
@@ -204,12 +560,18 @@ fn extract_into_scratch<'a>(
         ) {
             for g in [&g0, &g1, &g2] {
                 for y in 0..h as u32 {
-                    if !all_finite(g.row(y)) {
+                    if y & 63 == 0 {
+                        opts.checkpoint()?;
+                    }
+                    if !all_linear_dkl_safe(g.row(y), max_lin) {
                         return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
                     }
                 }
             }
-            return Ok(PlaneSource::Borrowed(StridedPlanes::Grids([g0, g1, g2])));
+            return Ok((
+                PlaneSource::Borrowed(StridedPlanes::Grids([g0, g1, g2])),
+                admitted.dkl,
+            ));
         }
     }
 
@@ -224,9 +586,12 @@ fn extract_into_scratch<'a>(
             )
         })?;
     }
-    match admitted {
-        RgbInput::Srgb(p) => {
+    match (admitted.mode, frame) {
+        (DecodeMode::SrgbU8, FrameView::Packed(p)) => {
             for y in 0..h as u32 {
+                if y & 63 == 0 {
+                    opts.checkpoint()?;
+                }
                 let row = p.row(y);
                 for px in row.as_chunks::<3>().0.iter().take(w) {
                     scratch[0].push(SRGB_LUT[usize::from(px[0])]);
@@ -235,14 +600,53 @@ fn extract_into_scratch<'a>(
                 }
             }
         }
-        RgbInput::LinearPacked(p) => {
+        (DecodeMode::SrgbU16, FrameView::Packed(p)) => {
             for y in 0..h as u32 {
+                if y & 63 == 0 {
+                    opts.checkpoint()?;
+                }
+                let row = p.row(y);
+                for px in row.as_chunks::<6>().0.iter().take(w) {
+                    scratch[0].push(srgb_eotf_scalar(f32::from(read_u16_ne(px, 0)) / 65_535.0));
+                    scratch[1].push(srgb_eotf_scalar(f32::from(read_u16_ne(px, 2)) / 65_535.0));
+                    scratch[2].push(srgb_eotf_scalar(f32::from(read_u16_ne(px, 4)) / 65_535.0));
+                }
+            }
+        }
+        (DecodeMode::SrgbF32, FrameView::Packed(p)) => {
+            for y in 0..h as u32 {
+                if y & 63 == 0 {
+                    opts.checkpoint()?;
+                }
                 let row = p.row(y);
                 for px in row.as_chunks::<12>().0.iter().take(w) {
-                    let r = f32::from_ne_bytes([px[0], px[1], px[2], px[3]]);
-                    let g = f32::from_ne_bytes([px[4], px[5], px[6], px[7]]);
-                    let b = f32::from_ne_bytes([px[8], px[9], px[10], px[11]]);
+                    let r = read_f32_ne(px, 0);
+                    let g = read_f32_ne(px, 4);
+                    let b = read_f32_ne(px, 8);
                     if !(r.is_finite() && g.is_finite() && b.is_finite()) {
+                        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+                    }
+                    scratch[0].push(srgb_eotf_scalar(r.clamp(0.0, 1.0)));
+                    scratch[1].push(srgb_eotf_scalar(g.clamp(0.0, 1.0)));
+                    scratch[2].push(srgb_eotf_scalar(b.clamp(0.0, 1.0)));
+                }
+            }
+        }
+        (DecodeMode::LinearPacked, FrameView::Packed(p)) => {
+            for y in 0..h as u32 {
+                if y & 63 == 0 {
+                    opts.checkpoint()?;
+                }
+                let row = p.row(y);
+                for px in row.as_chunks::<12>().0.iter().take(w) {
+                    let r = read_f32_ne(px, 0);
+                    let g = read_f32_ne(px, 4);
+                    let b = read_f32_ne(px, 8);
+                    if !(r.is_finite() && g.is_finite() && b.is_finite())
+                        || r.abs() > max_lin
+                        || g.abs() > max_lin
+                        || b.abs() > max_lin
+                    {
                         return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
                     }
                     scratch[0].push(r);
@@ -251,13 +655,237 @@ fn extract_into_scratch<'a>(
                 }
             }
         }
-        RgbInput::LinearPlanar(p) => {
+        (DecodeMode::PqU8, FrameView::Packed(p)) => {
+            for y in 0..h as u32 {
+                if y & 63 == 0 {
+                    opts.checkpoint()?;
+                }
+                let row = p.row(y);
+                for px in row.as_chunks::<3>().0.iter().take(w) {
+                    let (lr, lg, lb) = encoded_to_cd_m2(
+                        f32::from(px[0]) / 255.0,
+                        f32::from(px[1]) / 255.0,
+                        f32::from(px[2]) / 255.0,
+                        display,
+                    );
+                    scratch[0].push(lr);
+                    scratch[1].push(lg);
+                    scratch[2].push(lb);
+                }
+            }
+        }
+        (DecodeMode::PqU16, FrameView::Packed(p)) => {
+            for y in 0..h as u32 {
+                if y & 63 == 0 {
+                    opts.checkpoint()?;
+                }
+                let row = p.row(y);
+                for px in row.as_chunks::<6>().0.iter().take(w) {
+                    let (lr, lg, lb) = encoded_to_cd_m2(
+                        f32::from(read_u16_ne(px, 0)) / 65_535.0,
+                        f32::from(read_u16_ne(px, 2)) / 65_535.0,
+                        f32::from(read_u16_ne(px, 4)) / 65_535.0,
+                        display,
+                    );
+                    scratch[0].push(lr);
+                    scratch[1].push(lg);
+                    scratch[2].push(lb);
+                }
+            }
+        }
+        (DecodeMode::PqF32, FrameView::Packed(p)) => {
+            for y in 0..h as u32 {
+                if y & 63 == 0 {
+                    opts.checkpoint()?;
+                }
+                let row = p.row(y);
+                for px in row.as_chunks::<12>().0.iter().take(w) {
+                    let r = read_f32_ne(px, 0);
+                    let g = read_f32_ne(px, 4);
+                    let b = read_f32_ne(px, 8);
+                    if !(r.is_finite() && g.is_finite() && b.is_finite()) {
+                        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+                    }
+                    let (lr, lg, lb) = encoded_to_cd_m2(
+                        r.clamp(0.0, 1.0),
+                        g.clamp(0.0, 1.0),
+                        b.clamp(0.0, 1.0),
+                        display,
+                    );
+                    if !(lr.is_finite() && lg.is_finite() && lb.is_finite()) {
+                        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+                    }
+                    scratch[0].push(lr);
+                    scratch[1].push(lg);
+                    scratch[2].push(lb);
+                }
+            }
+        }
+        (DecodeMode::HlgU8, FrameView::Packed(p)) => {
+            for y in 0..h as u32 {
+                if y & 63 == 0 {
+                    opts.checkpoint()?;
+                }
+                let row = p.row(y);
+                for px in row.as_chunks::<3>().0.iter().take(w) {
+                    let (lr, lg, lb) = encoded_to_cd_m2(
+                        f32::from(px[0]) / 255.0,
+                        f32::from(px[1]) / 255.0,
+                        f32::from(px[2]) / 255.0,
+                        display,
+                    );
+                    scratch[0].push(lr);
+                    scratch[1].push(lg);
+                    scratch[2].push(lb);
+                }
+            }
+        }
+        (DecodeMode::HlgU16, FrameView::Packed(p)) => {
+            for y in 0..h as u32 {
+                if y & 63 == 0 {
+                    opts.checkpoint()?;
+                }
+                let row = p.row(y);
+                for px in row.as_chunks::<6>().0.iter().take(w) {
+                    let (lr, lg, lb) = encoded_to_cd_m2(
+                        f32::from(read_u16_ne(px, 0)) / 65_535.0,
+                        f32::from(read_u16_ne(px, 2)) / 65_535.0,
+                        f32::from(read_u16_ne(px, 4)) / 65_535.0,
+                        display,
+                    );
+                    scratch[0].push(lr);
+                    scratch[1].push(lg);
+                    scratch[2].push(lb);
+                }
+            }
+        }
+        (DecodeMode::HlgF32, FrameView::Packed(p)) => {
+            for y in 0..h as u32 {
+                if y & 63 == 0 {
+                    opts.checkpoint()?;
+                }
+                let row = p.row(y);
+                for px in row.as_chunks::<12>().0.iter().take(w) {
+                    let r = read_f32_ne(px, 0);
+                    let g = read_f32_ne(px, 4);
+                    let b = read_f32_ne(px, 8);
+                    if !(r.is_finite() && g.is_finite() && b.is_finite()) {
+                        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+                    }
+                    let (lr, lg, lb) = encoded_to_cd_m2(
+                        r.clamp(0.0, 1.0),
+                        g.clamp(0.0, 1.0),
+                        b.clamp(0.0, 1.0),
+                        display,
+                    );
+                    if !(lr.is_finite() && lg.is_finite() && lb.is_finite()) {
+                        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+                    }
+                    scratch[0].push(lr);
+                    scratch[1].push(lg);
+                    scratch[2].push(lb);
+                }
+            }
+        }
+        (DecodeMode::HdrLinearPacked(scale_nits), FrameView::Packed(p)) => {
+            for y in 0..h as u32 {
+                if y & 63 == 0 {
+                    opts.checkpoint()?;
+                }
+                let row = p.row(y);
+                for px in row.as_chunks::<12>().0.iter().take(w) {
+                    let r = read_f32_ne(px, 0);
+                    let g = read_f32_ne(px, 4);
+                    let b = read_f32_ne(px, 8);
+                    let (nr, ng, nb) = (r * scale_nits, g * scale_nits, b * scale_nits);
+                    if !(r.is_finite()
+                        && g.is_finite()
+                        && b.is_finite()
+                        && nr.is_finite()
+                        && ng.is_finite()
+                        && nb.is_finite())
+                    {
+                        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+                    }
+                    scratch[0].push(display.eotf.forward(
+                        nr,
+                        display.y_peak,
+                        display.y_black,
+                        display.y_refl,
+                    ));
+                    scratch[1].push(display.eotf.forward(
+                        ng,
+                        display.y_peak,
+                        display.y_black,
+                        display.y_refl,
+                    ));
+                    scratch[2].push(display.eotf.forward(
+                        nb,
+                        display.y_peak,
+                        display.y_black,
+                        display.y_refl,
+                    ));
+                }
+            }
+        }
+        (DecodeMode::HdrLinearPlanar(scale_nits), FrameView::Planar(p)) => {
             let ps = p.planes();
             for c in 0..3 {
                 if let Ok(grid) = ps[c].try_sample_grid::<f32>() {
                     for y in 0..h as u32 {
+                        if y & 63 == 0 {
+                            opts.checkpoint()?;
+                        }
+                        for &v in grid.row(y) {
+                            let nits = v * scale_nits;
+                            if !(v.is_finite() && nits.is_finite()) {
+                                return fail(
+                                    MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY),
+                                );
+                            }
+                            scratch[c].push(display.eotf.forward(
+                                nits,
+                                display.y_peak,
+                                display.y_black,
+                                display.y_refl,
+                            ));
+                        }
+                    }
+                } else {
+                    for y in 0..h as u32 {
+                        if y & 63 == 0 {
+                            opts.checkpoint()?;
+                        }
+                        let row = ps[c].row(y);
+                        for chunk in row.as_chunks::<4>().0.iter().take(w) {
+                            let v = read_f32_ne(chunk, 0);
+                            let nits = v * scale_nits;
+                            if !(v.is_finite() && nits.is_finite()) {
+                                return fail(
+                                    MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY),
+                                );
+                            }
+                            scratch[c].push(display.eotf.forward(
+                                nits,
+                                display.y_peak,
+                                display.y_black,
+                                display.y_refl,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        (DecodeMode::LinearPlanar, FrameView::Planar(p)) => {
+            let ps = p.planes();
+            for c in 0..3 {
+                if let Ok(grid) = ps[c].try_sample_grid::<f32>() {
+                    for y in 0..h as u32 {
+                        if y & 63 == 0 {
+                            opts.checkpoint()?;
+                        }
                         let row = grid.row(y);
-                        if !all_finite(row) {
+                        if !all_linear_dkl_safe(row, max_lin) {
                             return fail(
                                 MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY),
                             );
@@ -266,10 +894,13 @@ fn extract_into_scratch<'a>(
                     }
                 } else {
                     for y in 0..h as u32 {
+                        if y & 63 == 0 {
+                            opts.checkpoint()?;
+                        }
                         let row = ps[c].row(y);
                         for chunk in row.as_chunks::<4>().0.iter().take(w) {
-                            let v = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                            if !v.is_finite() {
+                            let v = read_f32_ne(chunk, 0);
+                            if !v.is_finite() || v.abs() > max_lin {
                                 return fail(
                                     MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY),
                                 );
@@ -282,29 +913,33 @@ fn extract_into_scratch<'a>(
         }
         _ => return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY)),
     }
-    Ok(PlaneSource::Scratch {
-        width: w,
-        height: h,
-    })
+    Ok((
+        PlaneSource::Scratch {
+            width: w,
+            height: h,
+        },
+        admitted.dkl,
+    ))
 }
 
 fn with_planes<T>(
     frame: &FrameView<'_>,
     opts: EvalOpts<'_>,
     min_size: (u32, u32),
+    display: DisplayModel,
     scratch: &mut [Vec<f32>; 3],
-    f: impl FnOnce(StridedPlanes<'_>) -> MetricResult<T>,
+    f: impl FnOnce(StridedPlanes<'_>, DklInput) -> MetricResult<T>,
 ) -> MetricResult<T> {
-    match extract_into_scratch(frame, opts, min_size, scratch)? {
-        PlaneSource::Borrowed(planes) => f(planes),
-        PlaneSource::Scratch { width, height } => {
+    match extract_into_scratch(frame, opts, min_size, display, scratch)? {
+        (PlaneSource::Borrowed(planes), dkl) => f(planes, dkl),
+        (PlaneSource::Scratch { width, height }, dkl) => {
             let planes = native(LinearPlanes::new(
                 [&scratch[0], &scratch[1], &scratch[2]],
                 width,
                 height,
                 width,
             ))?;
-            f(StridedPlanes::Uniform(planes))
+            f(StridedPlanes::Uniform(planes), dkl)
         }
     }
 }
@@ -429,10 +1064,10 @@ fn check_map_request(req: MapRequest<'_>, allowed: &[&str]) -> MetricResult<bool
     }
 }
 
-/// Exact heap bytes allocated by `extract_into_scratch` for `spec` (`(w, h)`).
+/// Exact heap bytes allocated by `extract_into_scratch` for `admitted` (`(w, h)`).
 #[inline]
-fn unpack_bytes(spec: &FrameSpec, w: usize, h: usize) -> u64 {
-    if spec.is_linear_srgb_f32_planar() && spec.storage() != StorageKind::Banded {
+fn unpack_bytes(spec: &FrameSpec, admitted: AdmittedSpec, w: usize, h: usize) -> u64 {
+    if admitted.zero_copy_planar && spec.storage() != StorageKind::Banded {
         return 0;
     }
     let n =
@@ -514,24 +1149,35 @@ const fn spatial_context_init(threads: usize) -> MemoryFootprint {
 }
 
 fn plan_spatial(
+    display: DisplayModel,
     ppd: f32,
     op: OperationKind,
     query: &ResourceQuery<'_>,
     bound: Option<(u32, u32, usize)>,
 ) -> MetricResult<ResourcePlan> {
-    match op {
-        OperationKind::Evaluate => {
-            validate_standard_rgb_spec(query.reference(), MIN_DIM).map_err(tag_family)?;
-            validate_standard_rgb_spec(query.effective_candidate(), MIN_DIM).map_err(tag_family)?;
-        }
-        OperationKind::PrepareReference => {
-            validate_standard_rgb_spec(query.reference(), MIN_DIM).map_err(tag_family)?;
-        }
-        OperationKind::WarmEvaluate => {
-            validate_standard_rgb_spec(query.effective_candidate(), MIN_DIM).map_err(tag_family)?;
-        }
+    let (ref_admitted, cand_admitted) = match op {
+        OperationKind::Evaluate => (
+            Some(validate_cvvdp_spec(query.reference(), MIN_DIM, display)?),
+            Some(validate_cvvdp_spec(
+                query.effective_candidate(),
+                MIN_DIM,
+                display,
+            )?),
+        ),
+        OperationKind::PrepareReference => (
+            Some(validate_cvvdp_spec(query.reference(), MIN_DIM, display)?),
+            None,
+        ),
+        OperationKind::WarmEvaluate => (
+            None,
+            Some(validate_cvvdp_spec(
+                query.effective_candidate(),
+                MIN_DIM,
+                display,
+            )?),
+        ),
         _ => return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY)),
-    }
+    };
 
     let want_map = check_map_request(query.map_request(), &[MAP_KEY])?;
     if cfg!(feature = "parallel") && query.max_threads().is_some() {
@@ -562,7 +1208,7 @@ fn plan_spatial(
                 w,
                 h,
                 n_levels,
-                unpack_bytes(r, w, h),
+                unpack_bytes(r, ref_admitted.unwrap(), w, h),
                 est_t,
                 bnd_t,
             );
@@ -592,7 +1238,7 @@ fn plan_spatial(
                 w,
                 h,
                 n_levels,
-                unpack_bytes(c, w, h),
+                unpack_bytes(c, cand_admitted.unwrap(), w, h),
                 want_map,
                 temp_scores,
                 est_t,
@@ -623,7 +1269,7 @@ fn plan_spatial(
                 w,
                 h,
                 n_levels,
-                unpack_bytes(r, w, h),
+                unpack_bytes(r, ref_admitted.unwrap(), w, h),
                 est_t,
                 bnd_t,
             );
@@ -631,7 +1277,7 @@ fn plan_spatial(
                 w,
                 h,
                 n_levels,
-                unpack_bytes(c, w, h),
+                unpack_bytes(c, cand_admitted.unwrap(), w, h),
                 want_map,
                 temp_scores,
                 est_t,
@@ -656,27 +1302,43 @@ fn plan_spatial(
 }
 
 fn plan_incremental(
+    display: DisplayModel,
     ppd: f32,
     op: OperationKind,
     query: &ResourceQuery<'_>,
     bound: Option<(u32, u32, usize)>,
 ) -> MetricResult<ResourcePlan> {
-    match op {
-        OperationKind::Evaluate => {
-            validate_standard_rgb_spec(query.reference(), MIN_DIM).map_err(tag_family)?;
-            validate_standard_rgb_spec(query.effective_candidate(), MIN_DIM).map_err(tag_family)?;
-        }
-        OperationKind::PrepareReference => {
-            validate_standard_rgb_spec(query.reference(), MIN_DIM).map_err(tag_family)?;
-        }
-        OperationKind::WarmEvaluate | OperationKind::PreparePatchSession => {
-            validate_standard_rgb_spec(query.effective_candidate(), MIN_DIM).map_err(tag_family)?;
-        }
-        OperationKind::PatchProbe { .. } => {
-            validate_standard_rgb_spec(query.effective_candidate(), (1, 1)).map_err(tag_family)?;
-        }
+    let (ref_admitted, cand_admitted) = match op {
+        OperationKind::Evaluate => (
+            Some(validate_cvvdp_spec(query.reference(), MIN_DIM, display)?),
+            Some(validate_cvvdp_spec(
+                query.effective_candidate(),
+                MIN_DIM,
+                display,
+            )?),
+        ),
+        OperationKind::PrepareReference => (
+            Some(validate_cvvdp_spec(query.reference(), MIN_DIM, display)?),
+            None,
+        ),
+        OperationKind::WarmEvaluate | OperationKind::PreparePatchSession => (
+            None,
+            Some(validate_cvvdp_spec(
+                query.effective_candidate(),
+                MIN_DIM,
+                display,
+            )?),
+        ),
+        OperationKind::PatchProbe { .. } => (
+            None,
+            Some(validate_cvvdp_spec(
+                query.effective_candidate(),
+                (1, 1),
+                display,
+            )?),
+        ),
         _ => return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY)),
-    }
+    };
 
     let _ = check_map_request(query.map_request(), &[])?;
     // Native cold incremental scores fault in code and allocator pages.
@@ -711,7 +1373,7 @@ fn plan_incremental(
                 w,
                 h,
                 n_levels,
-                unpack_bytes(r, w, h),
+                unpack_bytes(r, ref_admitted.unwrap(), w, h),
             )
             .max(ret);
             Ok(ResourcePlan::modeled(op)
@@ -738,7 +1400,7 @@ fn plan_incremental(
                 w,
                 h,
                 n_levels,
-                unpack_bytes(c, w, h),
+                unpack_bytes(c, cand_admitted.unwrap(), w, h),
                 score_scratch,
             );
             Ok(ResourcePlan::modeled(op)
@@ -760,13 +1422,13 @@ fn plan_incremental(
                 w,
                 h,
                 n_levels,
-                unpack_bytes(r, w, h),
+                unpack_bytes(r, ref_admitted.unwrap(), w, h),
             );
             let eval = crate::incremental::plan::warm_eval_bytes(
                 w,
                 h,
                 n_levels,
-                unpack_bytes(c, w, h),
+                unpack_bytes(c, cand_admitted.unwrap(), w, h),
                 score_scratch,
             );
             let scratch_result = if owned {
@@ -797,7 +1459,7 @@ fn plan_incremental(
                 crate::incremental::plan::band_count(ppd, w, h)
             };
             let ret = crate::incremental::plan::patch_session_retained_bytes(w, h, n_levels);
-            let prep = ret.saturating_add(unpack_bytes(base, w, h));
+            let prep = ret.saturating_add(unpack_bytes(base, cand_admitted.unwrap(), w, h));
             Ok(ResourcePlan::modeled(op)
                 .with_prepare_peak(MemoryFootprint::host_only(MemoryAmount::Exact(prep)))
                 .with_retained(MemoryFootprint::host_only(MemoryAmount::Exact(ret)))
@@ -827,7 +1489,12 @@ fn plan_incremental(
                 fh as usize,
                 n_levels,
                 to_rect(region),
-                unpack_bytes(patch, region.width as usize, region.height as usize),
+                unpack_bytes(
+                    patch,
+                    cand_admitted.unwrap(),
+                    region.width as usize,
+                    region.height as usize,
+                ),
                 score_scratch,
             );
             let halo_px = u64::from(PATCH_HALO_PX).saturating_mul(u64::from(PATCH_HALO_PX));
@@ -876,6 +1543,7 @@ impl Metric for CvvdpSpatial {
 
     fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
         plan_spatial(
+            self.preset.model(),
             self.preset.geometry().pixels_per_degree(),
             OperationKind::Evaluate,
             query,
@@ -913,6 +1581,7 @@ impl PrepareReference for CvvdpSpatial {
 
     fn plan_prepare(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
         plan_spatial(
+            self.preset.model(),
             self.preset.geometry().pixels_per_degree(),
             OperationKind::PrepareReference,
             query,
@@ -927,22 +1596,30 @@ impl PrepareReference for CvvdpSpatial {
     ) -> MetricResult<Self::Prepared> {
         spatial_options(opts)?;
         let (w, h) = reference.size();
+        let display = self.preset.model();
         let mut scratch = [Vec::new(), Vec::new(), Vec::new()];
-        let scorer = with_planes(reference, opts, (8, 8), &mut scratch, |planes| {
-            let params = CvvdpParams {
-                display: self.preset.model(),
-                ..CvvdpParams::default()
-            };
-            let mut scorer = native(NativeCvvdp::with_geometry(
-                w,
-                h,
-                params,
-                self.preset.geometry(),
-            ))?;
-            scorer.warm_linear_reference_strided(planes);
-            opts.checkpoint()?;
-            Ok(scorer)
-        })?;
+        let scorer = with_planes(
+            reference,
+            opts,
+            (8, 8),
+            display,
+            &mut scratch,
+            |planes, dkl| {
+                let params = CvvdpParams {
+                    display,
+                    ..CvvdpParams::default()
+                };
+                let mut scorer = native(NativeCvvdp::with_geometry(
+                    w,
+                    h,
+                    params,
+                    self.preset.geometry(),
+                ))?;
+                scorer.warm_linear_reference_strided_with_dkl(planes, dkl);
+                opts.checkpoint()?;
+                Ok(scorer)
+            },
+        )?;
         Ok(PreparedCvvdpSpatial {
             scorer,
             size: (w, h),
@@ -973,6 +1650,7 @@ impl WarmReference for PreparedCvvdpSpatial {
 
     fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
         plan_spatial(
+            self.scorer.display(),
             0.0,
             OperationKind::WarmEvaluate,
             query,
@@ -988,10 +1666,18 @@ impl WarmReference for PreparedCvvdpSpatial {
         spatial_options(opts)?;
         let want_map = opts.map_request().wants_key(MAP_KEY);
         let skip_scores = opts.skip_scores() && want_map;
+        let display = self.scorer.display();
         let scorer = &mut self.scorer;
-        let score = with_planes(candidate, opts, (8, 8), &mut self.scratch, |planes| {
-            native(scorer.score_warm_linear_reference_strided(planes, want_map))
-        })?;
+        let score = with_planes(
+            candidate,
+            opts,
+            (8, 8),
+            display,
+            &mut self.scratch,
+            |planes, dkl| {
+                native(scorer.score_warm_linear_reference_strided_with_dkl(planes, dkl, want_map))
+            },
+        )?;
         opts.checkpoint()?;
         let mut maps = Vec::with_capacity(usize::from(want_map));
         if want_map {
@@ -1020,10 +1706,18 @@ impl WarmReference for PreparedCvvdpSpatial {
         spatial_options(opts)?;
         let want_map = opts.map_request().wants_key(MAP_KEY);
         let skip_scores = opts.skip_scores() && want_map;
+        let display = self.scorer.display();
         let scorer = &mut self.scorer;
-        let score = with_planes(candidate, opts, (8, 8), &mut self.scratch, |planes| {
-            native(scorer.score_warm_linear_reference_strided(planes, want_map))
-        })?;
+        let score = with_planes(
+            candidate,
+            opts,
+            (8, 8),
+            display,
+            &mut self.scratch,
+            |planes, dkl| {
+                native(scorer.score_warm_linear_reference_strided_with_dkl(planes, dkl, want_map))
+            },
+        )?;
         opts.checkpoint()?;
         let map = if want_map {
             self.scorer.last_diffmap()
@@ -1031,7 +1725,7 @@ impl WarmReference for PreparedCvvdpSpatial {
             &[]
         };
         let eval = SpatialBorrowedEval {
-            jod: (!skip_scores).then(|| f64::from(score)),
+            jod: (!skip_scores).then_some(f64::from(score)),
             map,
             size: candidate.size(),
         };
@@ -1076,6 +1770,7 @@ impl Metric for Cvvdp {
 
     fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
         plan_incremental(
+            self.preset.model(),
             self.preset.geometry().pixels_per_degree(),
             OperationKind::Evaluate,
             query,
@@ -1112,6 +1807,7 @@ impl PrepareReference for Cvvdp {
 
     fn plan_prepare(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
         plan_incremental(
+            self.preset.model(),
             self.preset.geometry().pixels_per_degree(),
             OperationKind::PrepareReference,
             query,
@@ -1126,11 +1822,21 @@ impl PrepareReference for Cvvdp {
     ) -> MetricResult<Self::Prepared> {
         opts.checkpoint()?;
         let preset = self.preset;
+        let display = preset.model();
         let mut scratch = [Vec::new(), Vec::new(), Vec::new()];
-        let iref = with_planes(reference, opts, (8, 8), &mut scratch, |planes| {
-            opts.checkpoint()?;
-            native(IncrementalRef::from_preset_strided(preset, planes))
-        })?;
+        let iref = with_planes(
+            reference,
+            opts,
+            (8, 8),
+            display,
+            &mut scratch,
+            |planes, dkl| {
+                opts.checkpoint()?;
+                native(IncrementalRef::from_preset_strided_with_dkl(
+                    preset, planes, dkl,
+                ))
+            },
+        )?;
         opts.checkpoint()?;
         Ok(PreparedCvvdp {
             reference: iref,
@@ -1160,6 +1866,7 @@ impl WarmReference for PreparedCvvdp {
 
     fn plan_eval(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
         plan_incremental(
+            self.reference.display(),
             0.0,
             OperationKind::WarmEvaluate,
             query,
@@ -1179,11 +1886,19 @@ impl WarmReference for PreparedCvvdp {
         opts.checkpoint()?;
         reject_maps(opts)?;
         let iref = &self.reference;
+        let display = iref.display();
         let ws = &mut self.workspace;
-        let score = with_planes(candidate, opts, (8, 8), &mut self.scratch, |planes| {
-            opts.checkpoint()?;
-            native(ws.compare_strided(iref, planes))
-        })?;
+        let score = with_planes(
+            candidate,
+            opts,
+            (8, 8),
+            display,
+            &mut self.scratch,
+            |planes, dkl| {
+                opts.checkpoint()?;
+                native(ws.compare_strided_with_dkl(iref, planes, dkl))
+            },
+        )?;
         opts.checkpoint()?;
         build_assessment(score)
     }
@@ -1197,11 +1912,19 @@ impl WarmReference for PreparedCvvdp {
         opts.checkpoint()?;
         reject_maps(opts)?;
         let iref = &self.reference;
+        let display = iref.display();
         let ws = &mut self.workspace;
-        let score = with_planes(candidate, opts, (8, 8), &mut self.scratch, |planes| {
-            opts.checkpoint()?;
-            native(ws.compare_strided(iref, planes))
-        })?;
+        let score = with_planes(
+            candidate,
+            opts,
+            (8, 8),
+            display,
+            &mut self.scratch,
+            |planes, dkl| {
+                opts.checkpoint()?;
+                native(ws.compare_strided_with_dkl(iref, planes, dkl))
+            },
+        )?;
         opts.checkpoint()?;
         let eval = ScalarEval { score };
         consumer(&EvaluationRef::new(&eval))
@@ -1224,6 +1947,7 @@ impl PreparePatchSession for PreparedCvvdp {
 
     fn plan_patch_session(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
         plan_incremental(
+            self.reference.display(),
             0.0,
             OperationKind::PreparePatchSession,
             query,
@@ -1245,11 +1969,23 @@ impl PreparePatchSession for PreparedCvvdp {
         opts: EvalOpts<'_>,
     ) -> MetricResult<Self::Session<'a>> {
         opts.checkpoint()?;
+        let display = self.reference.display();
         let mut patch_buf = [Vec::new(), Vec::new(), Vec::new()];
-        let state = with_planes(baseline, opts, (8, 8), &mut patch_buf, |planes| {
-            opts.checkpoint()?;
-            native(IncrementalState::new_strided(&self.reference, planes))
-        })?;
+        let state = with_planes(
+            baseline,
+            opts,
+            (8, 8),
+            display,
+            &mut patch_buf,
+            |planes, dkl| {
+                opts.checkpoint()?;
+                native(IncrementalState::new_strided_with_dkl(
+                    &self.reference,
+                    planes,
+                    dkl,
+                ))
+            },
+        )?;
         for v in &mut patch_buf {
             *v = Vec::new();
         }
@@ -1283,6 +2019,7 @@ impl PatchSession for CvvdpPatchSession<'_> {
         query: &ResourceQuery<'_>,
     ) -> MetricResult<ResourcePlan> {
         plan_incremental(
+            self.reference.display(),
             0.0,
             OperationKind::PatchProbe { region },
             query,
@@ -1312,10 +2049,18 @@ impl PatchSession for CvvdpPatchSession<'_> {
         opts.checkpoint()?;
         reject_maps(opts)?;
         let iref = self.reference;
-        let state = with_planes(baseline, opts, (8, 8), &mut self.patch_buf, |planes| {
-            opts.checkpoint()?;
-            native(IncrementalState::new_strided(iref, planes))
-        })?;
+        let display = iref.display();
+        let state = with_planes(
+            baseline,
+            opts,
+            (8, 8),
+            display,
+            &mut self.patch_buf,
+            |planes, dkl| {
+                opts.checkpoint()?;
+                native(IncrementalState::new_strided_with_dkl(iref, planes, dkl))
+            },
+        )?;
         self.state = state;
         build_assessment(self.state.score())
     }
@@ -1330,13 +2075,23 @@ impl PatchSession for CvvdpPatchSession<'_> {
         reject_maps(opts)?;
         let rect = to_rect(region);
         let iref = self.reference;
+        let display = iref.display();
         let state = &mut self.state;
         let cp = &mut self.checkpoint;
-        let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
-            let s = native(state.update_patch_checkpointed_strided(iref, rect, planes, cp))?;
-            state.rollback(cp);
-            Ok(s)
-        })?;
+        let score = with_planes(
+            patch,
+            opts,
+            (1, 1),
+            display,
+            &mut self.patch_buf,
+            |planes, dkl| {
+                let s = native(
+                    state.update_patch_checkpointed_strided_with_dkl(iref, rect, planes, cp, dkl),
+                )?;
+                state.rollback(cp);
+                Ok(s)
+            },
+        )?;
         build_assessment(score)
     }
 
@@ -1351,13 +2106,23 @@ impl PatchSession for CvvdpPatchSession<'_> {
         reject_maps(opts)?;
         let rect = to_rect(region);
         let iref = self.reference;
+        let display = iref.display();
         let state = &mut self.state;
         let cp = &mut self.checkpoint;
-        let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
-            let s = native(state.update_patch_checkpointed_strided(iref, rect, planes, cp))?;
-            state.rollback(cp);
-            Ok(s)
-        })?;
+        let score = with_planes(
+            patch,
+            opts,
+            (1, 1),
+            display,
+            &mut self.patch_buf,
+            |planes, dkl| {
+                let s = native(
+                    state.update_patch_checkpointed_strided_with_dkl(iref, rect, planes, cp, dkl),
+                )?;
+                state.rollback(cp);
+                Ok(s)
+            },
+        )?;
         let eval = ScalarEval { score };
         consumer(&EvaluationRef::new(&eval))
     }
@@ -1372,10 +2137,16 @@ impl PatchSession for CvvdpPatchSession<'_> {
         reject_maps(opts)?;
         let rect = to_rect(region);
         let iref = self.reference;
+        let display = iref.display();
         let state = &mut self.state;
-        let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
-            native(state.update_patch_strided(iref, rect, planes))
-        })?;
+        let score = with_planes(
+            patch,
+            opts,
+            (1, 1),
+            display,
+            &mut self.patch_buf,
+            |planes, dkl| native(state.update_patch_strided_with_dkl(iref, rect, planes, dkl)),
+        )?;
         build_assessment(score)
     }
 
@@ -1390,10 +2161,16 @@ impl PatchSession for CvvdpPatchSession<'_> {
         reject_maps(opts)?;
         let rect = to_rect(region);
         let iref = self.reference;
+        let display = iref.display();
         let state = &mut self.state;
-        let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
-            native(state.update_patch_strided(iref, rect, planes))
-        })?;
+        let score = with_planes(
+            patch,
+            opts,
+            (1, 1),
+            display,
+            &mut self.patch_buf,
+            |planes, dkl| native(state.update_patch_strided_with_dkl(iref, rect, planes, dkl)),
+        )?;
         let eval = ScalarEval { score };
         consumer(&EvaluationRef::new(&eval))
     }
@@ -1411,11 +2188,21 @@ impl PatchSession for CvvdpPatchSession<'_> {
         reject_maps(opts)?;
         let rect = to_rect(region);
         let iref = self.reference;
+        let display = iref.display();
         let state = &mut self.state;
         let cp = &mut self.checkpoint;
-        let score = with_planes(patch, opts, (1, 1), &mut self.patch_buf, |planes| {
-            native(state.update_patch_checkpointed_strided(iref, rect, planes, cp))
-        })?;
+        let score = with_planes(
+            patch,
+            opts,
+            (1, 1),
+            display,
+            &mut self.patch_buf,
+            |planes, dkl| {
+                native(
+                    state.update_patch_checkpointed_strided_with_dkl(iref, rect, planes, cp, dkl),
+                )
+            },
+        )?;
         let eval = ScalarEval { score };
         match decide(&EvaluationRef::new(&eval)) {
             Ok(PatchDecision::Commit) => Ok(PatchDecision::Commit),

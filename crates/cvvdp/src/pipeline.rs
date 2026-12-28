@@ -10,7 +10,7 @@
 use alloc::vec::Vec;
 
 #[cfg(feature = "zenpsy")]
-use crate::color::strided_planes_to_dkl_planar;
+use crate::color::strided_planes_to_dkl_planar_with;
 #[cfg(feature = "pixels")]
 use crate::color::{converted_view_to_dkl_planar, srgb_view_to_dkl_planar};
 use crate::color::{
@@ -684,21 +684,28 @@ impl Cvvdp {
     }
 
     #[cfg(feature = "zenpsy")]
-    pub(crate) fn warm_linear_reference_strided(
+    pub(crate) fn display(&self) -> crate::params::DisplayModel {
+        self.params.display
+    }
+
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn warm_linear_reference_strided_with_dkl(
         &mut self,
         planes: crate::incremental::StridedPlanes<'_>,
+        dkl: crate::incremental::DklInput,
     ) {
         let (w, h) = (self.width, self.height);
         let n_levels = self.freqs.len();
         let (a, rg, vy, _, _, _) = scratch_dkl_planes(&mut self.scratch);
-        strided_planes_to_dkl_planar(planes, self.params.display, a, rg, vy);
+        strided_planes_to_dkl_planar_with(planes, dkl, a, rg, vy);
         self.cache_full_warm_reference(w, h, n_levels);
     }
 
     #[cfg(feature = "zenpsy")]
-    pub(crate) fn score_warm_linear_reference_strided(
+    pub(crate) fn score_warm_linear_reference_strided_with_dkl(
         &mut self,
         planes: crate::incremental::StridedPlanes<'_>,
+        dkl: crate::incremental::DklInput,
         want_map: bool,
     ) -> Result<f32> {
         if !self.warm_active {
@@ -712,7 +719,7 @@ impl Cvvdp {
             });
         }
         let (_, _, _, a, rg, vy) = scratch_dkl_planes(&mut self.scratch);
-        strided_planes_to_dkl_planar(planes, self.params.display, a, rg, vy);
+        strided_planes_to_dkl_planar_with(planes, dkl, a, rg, vy);
         self.score_internal_with_warm(want_map)
     }
 
