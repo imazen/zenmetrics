@@ -101,7 +101,7 @@ pub fn cost_per_1000_by_tier(reports: &[WorkerReport]) -> Vec<(ResourceClass, Op
             .fold((0.0_f64, 0u64), |(s, j), r| {
                 (s + r.spent_usd(), j + r.jobs_done)
             });
-        let per_k = (jobs > 0).then(|| spent / jobs as f64 * 1000.0);
+        let per_k = (jobs > 0).then_some(spent / jobs as f64 * 1000.0);
         (t, per_k)
     })
     .collect()
