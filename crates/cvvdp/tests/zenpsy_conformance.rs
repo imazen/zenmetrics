@@ -1005,12 +1005,13 @@ fn cvvdp_zenpsy_hdr_p3_and_rgb16_match_native_and_fail_closed() {
     let warm_p3_8 = prepare_reference(&sdr_metric, &rf_p3_8, EvalOpts::new()).unwrap();
     assert_zero_warm_allocs("p3_srgb8", warm_p3_8, &df_p3_8, got_p3_8);
 
-    // Also verify RGB16 sRGB BT.709 and Display P3 match Cvvdp::score_u16.
+    // Also verify RGB16 sRGB BT.709, Display P3, and BT.2020 match Cvvdp::score_u16.
     let r16 = mk_u16(0);
     let d16 = mk_u16(900);
     for (name, primaries, cp) in [
         ("bt709_srgb16", Primaries::Bt709, CvvdpPrimaries::Bt709),
         ("p3_srgb16", Primaries::DisplayP3, CvvdpPrimaries::DisplayP3),
+        ("bt2020_srgb16", Primaries::Bt2020, CvvdpPrimaries::Bt2020),
     ] {
         let fmt = PixelFormat::new(
             SampleLayout::RGB16,
@@ -1055,7 +1056,7 @@ fn cvvdp_zenpsy_hdr_p3_and_rgb16_match_native_and_fail_closed() {
         );
     }
 
-    // 2. HDR PQ RGB16 (BT.2020 + Display P3), RGB8, RGBF32, and CvvdpSpatial diffmap parity.
+    // 2. HDR PQ RGB16 (BT.2020 + Display P3 + BT.709), RGB8, RGBF32, and CvvdpSpatial diffmap parity.
     let pq_preset = DisplayPreset::StandardHdrPq;
     let mut pq_metric = Cvvdp::new(pq_preset);
     let mut pq_spatial = CvvdpSpatial::new(pq_preset);
@@ -1073,6 +1074,13 @@ fn cvvdp_zenpsy_hdr_p3_and_rgb16_match_native_and_fail_closed() {
             CvvdpPrimaries::DisplayP3,
             Some(DiffuseWhite::BT2408),
             true,
+        ),
+        (
+            "bt709_pq16",
+            Primaries::Bt709,
+            CvvdpPrimaries::Bt709,
+            None,
+            false,
         ),
     ] {
         let fmt = PixelFormat::new(
@@ -1350,28 +1358,43 @@ fn cvvdp_zenpsy_hdr_p3_and_rgb16_match_native_and_fail_closed() {
     let warm_hlg = prepare_reference(&hlg_metric, &rf_hlg, EvalOpts::new()).unwrap();
     assert_zero_warm_allocs("bt2020_hlg16", warm_hlg, &df_hlg, got_hlg);
 
-    // 4. Linear RGBF32 (packed & planar) across BT.709, Display P3, BT.2020 on StandardHdrLinear.
+    // 4. Anchored HDR Linear RGBF32 (packed & planar) across BT.709, Display P3,
+    // BT.2020 on StandardHdrLinear: matches native Cvvdp::score_f32 (pycvvdp
+    // absolute cd/m² contract) both for DiffuseWhite::new(1.0) and DiffuseWhite::BT2408.
     let lin_preset = DisplayPreset::StandardHdrLinear;
     let mut lin_metric = Cvvdp::new(lin_preset);
-    let r_lin_p = mk_f32_packed(1.0, 0.0);
-    let d_lin_p = mk_f32_packed(1.0, 0.06);
-    let r_planes = unpack_planar(&r_lin_p);
-    let d_planes = unpack_planar(&d_lin_p);
+    let mut lin_spatial = CvvdpSpatial::new(lin_preset);
+    let dw_1nit = DiffuseWhite::new(1.0).unwrap();
+    let r_lin_nits: Vec<f32> = mk_f32_packed(1.0, 0.0)
+        .into_iter()
+        .map(|v| 5.0 + v * 900.0)
+        .collect();
+    let d_lin_nits: Vec<f32> = mk_f32_packed(1.0, 0.06)
+        .into_iter()
+        .map(|v| 5.0 + v * 900.0)
+        .collect();
+    let r_lin_203: Vec<f32> = r_lin_nits.iter().map(|&v| v / 203.0).collect();
+    let d_lin_203: Vec<f32> = d_lin_nits.iter().map(|&v| v / 203.0).collect();
+    let r_planes_nits = unpack_planar(&r_lin_nits);
+    let d_planes_nits = unpack_planar(&d_lin_nits);
+    let r_planes_203 = unpack_planar(&r_lin_203);
+    let d_planes_203 = unpack_planar(&d_lin_203);
     for (name, primaries, cp) in [
         ("lin_bt709", Primaries::Bt709, CvvdpPrimaries::Bt709),
         ("lin_p3", Primaries::DisplayP3, CvvdpPrimaries::DisplayP3),
         ("lin_bt2020", Primaries::Bt2020, CvvdpPrimaries::Bt2020),
     ] {
-        let cs = ColorSpace::rgb(
+        // 4a. DiffuseWhite::new(1.0) (pre-scaled cd/m²) matches Cvvdp::score_f32 directly.
+        let cs_1 = ColorSpace::rgb(
             primaries,
             Transfer::Linear,
             SignalRange::Full,
             AlphaMode::None,
-            None,
+            Some(dw_1nit),
         );
-        let fmt = PixelFormat::new(SampleLayout::RGBF32, cs.clone()).unwrap();
-        let rb = PixelBuf::from_bytes(f32_bytes(&r_lin_p), w, h, fmt.clone()).unwrap();
-        let db = PixelBuf::from_bytes(f32_bytes(&d_lin_p), w, h, fmt).unwrap();
+        let fmt_1 = PixelFormat::new(SampleLayout::RGBF32, cs_1.clone()).unwrap();
+        let rb = PixelBuf::from_bytes(f32_bytes(&r_lin_nits), w, h, fmt_1.clone()).unwrap();
+        let db = PixelBuf::from_bytes(f32_bytes(&d_lin_nits), w, h, fmt_1).unwrap();
         let mut native = cvvdp::Cvvdp::with_geometry(
             w,
             h,
@@ -1385,19 +1408,7 @@ fn cvvdp_zenpsy_hdr_p3_and_rgb16_match_native_and_fail_closed() {
             lin_preset.geometry(),
         )
         .unwrap();
-        let exp = f64::from(
-            native
-                .score_from_linear_planes(
-                    &r_planes[0],
-                    &r_planes[1],
-                    &r_planes[2],
-                    &d_planes[0],
-                    &d_planes[1],
-                    &d_planes[2],
-                    w as usize,
-                )
-                .unwrap(),
-        );
+        let exp = f64::from(native.score_f32(&r_lin_nits, &d_lin_nits).unwrap());
         let got_packed = score(
             &mut lin_metric,
             &FrameView::from(rb.as_view()),
@@ -1410,12 +1421,24 @@ fn cvvdp_zenpsy_hdr_p3_and_rgb16_match_native_and_fail_closed() {
         .value;
         assert!(
             (got_packed - exp).abs() < 1e-3,
-            "{name} packed: {got_packed} vs {exp}"
+            "{name} packed (1 nit): {got_packed} vs native score_f32 {exp}"
+        );
+        let sp_out = lin_spatial
+            .evaluate(
+                &FrameView::from(rb.as_view()),
+                &FrameView::from(db.as_view()),
+                EvalOpts::new().with_map(MAP_KEY),
+            )
+            .unwrap();
+        assert!(
+            (sp_out.primary_score().unwrap().value - exp).abs() < 1e-5,
+            "{name} spatial (1 nit): {} vs {exp}",
+            sp_out.primary_score().unwrap().value
         );
 
         let r_pv = core::array::from_fn::<_, 3, _>(|c| {
             PlaneView::from_samples(
-                &r_planes[c],
+                &r_planes_nits[c],
                 w,
                 h,
                 PlaneFormat::new(
@@ -1427,7 +1450,7 @@ fn cvvdp_zenpsy_hdr_p3_and_rgb16_match_native_and_fail_closed() {
         });
         let d_pv = core::array::from_fn::<_, 3, _>(|c| {
             PlaneView::from_samples(
-                &d_planes[c],
+                &d_planes_nits[c],
                 w,
                 h,
                 PlaneFormat::new(
@@ -1437,8 +1460,12 @@ fn cvvdp_zenpsy_hdr_p3_and_rgb16_match_native_and_fail_closed() {
             )
             .unwrap()
         });
-        let r_pf = FrameView::from(PlanarView::new(w, h, &r_pv).unwrap().with_color(cs.clone()));
-        let d_pf = FrameView::from(PlanarView::new(w, h, &d_pv).unwrap().with_color(cs));
+        let r_pf = FrameView::from(
+            PlanarView::new(w, h, &r_pv)
+                .unwrap()
+                .with_color(cs_1.clone()),
+        );
+        let d_pf = FrameView::from(PlanarView::new(w, h, &d_pv).unwrap().with_color(cs_1));
         let got_planar = score(&mut lin_metric, &r_pf, &d_pf, EvalOpts::new())
             .unwrap()
             .primary_score()
@@ -1447,6 +1474,74 @@ fn cvvdp_zenpsy_hdr_p3_and_rgb16_match_native_and_fail_closed() {
         assert_eq!(got_planar.to_bits(), got_packed.to_bits());
         let warm = prepare_reference(&lin_metric, &r_pf, EvalOpts::new()).unwrap();
         assert_zero_warm_allocs(name, warm, &d_pf, got_planar);
+
+        // 4b. DiffuseWhite::BT2408 (1.0 = 203 cd/m²) with HDR metadata scales
+        // identically into physical cd/m² for both packed and planar frames.
+        let cs_203 = ColorSpace::rgb(
+            primaries,
+            Transfer::Linear,
+            SignalRange::Full,
+            AlphaMode::None,
+            Some(DiffuseWhite::BT2408),
+        );
+        let fmt_203 = PixelFormat::new(SampleLayout::RGBF32, cs_203.clone()).unwrap();
+        let rb_203 = PixelBuf::from_bytes(f32_bytes(&r_lin_203), w, h, fmt_203.clone())
+            .unwrap()
+            .with_hdr(hdr_meta.clone());
+        let db_203 = PixelBuf::from_bytes(f32_bytes(&d_lin_203), w, h, fmt_203)
+            .unwrap()
+            .with_hdr(hdr_meta.clone());
+        let got_203 = score(
+            &mut lin_metric,
+            &FrameView::from(rb_203.as_view()),
+            &FrameView::from(db_203.as_view()),
+            EvalOpts::new(),
+        )
+        .unwrap()
+        .primary_score()
+        .unwrap()
+        .value;
+        assert!(
+            (got_203 - exp).abs() < 1e-3,
+            "{name} BT2408 packed: {got_203} vs {exp}"
+        );
+        let r_pv_203 = core::array::from_fn::<_, 3, _>(|c| {
+            PlaneView::from_samples(
+                &r_planes_203[c],
+                w,
+                h,
+                PlaneFormat::new(
+                    [PlaneRole::R, PlaneRole::G, PlaneRole::B][c],
+                    SampleType::F32,
+                ),
+            )
+            .unwrap()
+        });
+        let d_pv_203 = core::array::from_fn::<_, 3, _>(|c| {
+            PlaneView::from_samples(
+                &d_planes_203[c],
+                w,
+                h,
+                PlaneFormat::new(
+                    [PlaneRole::R, PlaneRole::G, PlaneRole::B][c],
+                    SampleType::F32,
+                ),
+            )
+            .unwrap()
+        });
+        let r_pf_203 = FrameView::from(
+            PlanarView::new(w, h, &r_pv_203)
+                .unwrap()
+                .with_color(cs_203.clone()),
+        );
+        let d_pf_203 =
+            FrameView::from(PlanarView::new(w, h, &d_pv_203).unwrap().with_color(cs_203));
+        let got_203_planar = score(&mut lin_metric, &r_pf_203, &d_pf_203, EvalOpts::new())
+            .unwrap()
+            .primary_score()
+            .unwrap()
+            .value;
+        assert_eq!(got_203_planar.to_bits(), got_203.to_bits());
     }
 
     // 5. Fail-closed checks: mismatched transfer/primaries, HLG display mode,
@@ -1538,22 +1633,12 @@ fn cvvdp_zenpsy_hdr_p3_and_rgb16_match_native_and_fail_closed() {
         "srgb on linear",
     );
 
-    // Primaries mismatches vs preset.
-    let srgb_bt2020_8 = mk_packed(
+    // Primaries / anchoring mismatches vs preset.
+    let unknown_prim_srgb = mk_packed(
         SampleLayout::RGB8,
         ColorSpace::rgb(
-            Primaries::Bt2020,
+            Primaries::Unknown,
             Transfer::Srgb,
-            SignalRange::Full,
-            AlphaMode::None,
-            None,
-        ),
-    );
-    let pq_bt709_16 = mk_packed(
-        SampleLayout::RGB16,
-        ColorSpace::rgb(
-            Primaries::Bt709,
-            Transfer::Pq,
             SignalRange::Full,
             AlphaMode::None,
             None,
@@ -1569,35 +1654,45 @@ fn cvvdp_zenpsy_hdr_p3_and_rgb16_match_native_and_fail_closed() {
             None,
         ),
     );
-    let lin_bt2020 = mk_packed(
-        SampleLayout::RGBF32,
-        ColorSpace::rgb(
-            Primaries::Bt2020,
-            Transfer::Linear,
-            SignalRange::Full,
-            AlphaMode::None,
-            None,
-        ),
+    let unanchored_lin = mk_packed(SampleLayout::RGBF32, ColorSpace::LINEAR_SRGB);
+    let unanchored_lin_planes = core::array::from_fn::<_, 3, _>(|c| {
+        PlaneView::from_samples(
+            &r_planes_203[c],
+            w,
+            h,
+            PlaneFormat::new(
+                [PlaneRole::R, PlaneRole::G, PlaneRole::B][c],
+                SampleType::F32,
+            ),
+        )
+        .unwrap()
+    });
+    let unanchored_lin_planar = FrameView::from(
+        PlanarView::new(w, h, &unanchored_lin_planes)
+            .unwrap()
+            .with_color(ColorSpace::LINEAR_SRGB),
     );
     assert_unsupported(
         &mut sdr_metric,
-        &FrameView::from(srgb_bt2020_8.as_view()),
-        "bt2020 srgb on sdr",
-    );
-    assert_unsupported(
-        &mut sdr_metric,
-        &FrameView::from(lin_bt2020.as_view()),
-        "bt2020 linear on sdr",
-    );
-    assert_unsupported(
-        &mut pq_metric,
-        &FrameView::from(pq_bt709_16.as_view()),
-        "bt709 pq on pq",
+        &FrameView::from(unknown_prim_srgb.as_view()),
+        "unknown primaries on sdr",
     );
     assert_unsupported(
         &mut hlg_metric,
         &FrameView::from(hlg_p3_16.as_view()),
         "p3 hlg on hlg",
+    );
+    // StandardHdrLinear requires an explicit DiffuseWhite anchor; never silently
+    // relabel unanchored [0, 1] linear as 1500 cd/m².
+    assert_unsupported(
+        &mut lin_metric,
+        &FrameView::from(unanchored_lin.as_view()),
+        "unanchored linear packed on StandardHdrLinear",
+    );
+    assert_unsupported(
+        &mut lin_metric,
+        &unanchored_lin_planar,
+        "unanchored linear planar on StandardHdrLinear",
     );
 
     // Alpha, narrow range, orientation, HLG display mode, HDR on SDR, diffuse_white on linear/HLG.
@@ -1679,9 +1774,9 @@ fn cvvdp_zenpsy_hdr_p3_and_rgb16_match_native_and_fail_closed() {
         "pending orientation",
     );
     assert_unsupported(
-        &mut lin_metric,
+        &mut sdr_metric,
         &FrameView::from(lin_with_dw.as_view()),
-        "diffuse_white on linear",
+        "diffuse_white on sdr linear",
     );
     assert_unsupported(
         &mut hlg_metric,
@@ -1689,7 +1784,18 @@ fn cvvdp_zenpsy_hdr_p3_and_rgb16_match_native_and_fail_closed() {
         "diffuse_white on hlg",
     );
 
-    // Non-finite f32 samples fail InvalidInput across PQ/HLG/sRGB/Linear.
+    // Non-finite f32 samples fail InvalidInput across PQ/HLG/sRGB/HdrLinear/SdrLinear.
+    let hdr_lin_203_fmt = PixelFormat::new(
+        SampleLayout::RGBF32,
+        ColorSpace::rgb(
+            Primaries::Bt709,
+            Transfer::Linear,
+            SignalRange::Full,
+            AlphaMode::None,
+            Some(DiffuseWhite::BT2408),
+        ),
+    )
+    .unwrap();
     for bad_val in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let mut bad = rf32_pq.clone();
         bad[5] = bad_val;
@@ -1708,20 +1814,9 @@ fn cvvdp_zenpsy_hdr_p3_and_rgb16_match_native_and_fail_closed() {
             ErrorKind::InvalidInput
         );
 
-        let bad_lin = PixelBuf::from_bytes(
-            f32_bytes(&bad),
-            w,
-            h,
-            PixelFormat::new(SampleLayout::RGBF32, ColorSpace::LINEAR_SRGB).unwrap(),
-        )
-        .unwrap();
-        let ok_lin = PixelBuf::from_bytes(
-            f32_bytes(&rf32_pq),
-            w,
-            h,
-            PixelFormat::new(SampleLayout::RGBF32, ColorSpace::LINEAR_SRGB).unwrap(),
-        )
-        .unwrap();
+        let bad_lin = PixelBuf::from_bytes(f32_bytes(&bad), w, h, hdr_lin_203_fmt.clone()).unwrap();
+        let ok_lin =
+            PixelBuf::from_bytes(f32_bytes(&r_lin_203), w, h, hdr_lin_203_fmt.clone()).unwrap();
         assert_eq!(
             score(
                 &mut lin_metric,
@@ -1830,17 +1925,17 @@ fn cvvdp_zenpsy_hdr_p3_and_rgb16_match_native_and_fail_closed() {
         ErrorKind::UnsupportedInput
     );
 
-    // Finite linear overflow (which would overflow scale * v + bias to +inf) fails InvalidInput.
+    // Finite linear overflow (SDR `scale * v + bias` and HDR `v * scale_nits`) fails InvalidInput.
     let mut overflow_lin = rf32_pq.clone();
     overflow_lin[2] = 3.0e38;
-    let ov_lin_buf = PixelBuf::from_bytes(
+    let ov_sdr_lin = PixelBuf::from_bytes(
         f32_bytes(&overflow_lin),
         w,
         h,
         PixelFormat::new(SampleLayout::RGBF32, ColorSpace::LINEAR_SRGB).unwrap(),
     )
     .unwrap();
-    let ok_lin_buf = PixelBuf::from_bytes(
+    let ok_sdr_lin = PixelBuf::from_bytes(
         f32_bytes(&rf32_pq),
         w,
         h,
@@ -1849,9 +1944,25 @@ fn cvvdp_zenpsy_hdr_p3_and_rgb16_match_native_and_fail_closed() {
     .unwrap();
     assert_eq!(
         score(
+            &mut sdr_metric,
+            &FrameView::from(ok_sdr_lin.as_view()),
+            &FrameView::from(ov_sdr_lin.as_view()),
+            EvalOpts::new(),
+        )
+        .err()
+        .unwrap()
+        .error()
+        .kind(),
+        ErrorKind::InvalidInput
+    );
+    let ov_hdr_lin =
+        PixelBuf::from_bytes(f32_bytes(&overflow_lin), w, h, hdr_lin_203_fmt.clone()).unwrap();
+    let ok_hdr_lin = PixelBuf::from_bytes(f32_bytes(&r_lin_203), w, h, hdr_lin_203_fmt).unwrap();
+    assert_eq!(
+        score(
             &mut lin_metric,
-            &FrameView::from(ok_lin_buf.as_view()),
-            &FrameView::from(ov_lin_buf.as_view()),
+            &FrameView::from(ok_hdr_lin.as_view()),
+            &FrameView::from(ov_hdr_lin.as_view()),
             EvalOpts::new(),
         )
         .err()

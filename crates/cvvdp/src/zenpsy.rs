@@ -190,13 +190,15 @@ enum PlaneSource<'a> {
     Scratch { width: usize, height: usize },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum DecodeMode {
     SrgbU8,
     SrgbU16,
     SrgbF32,
     LinearPacked,
     LinearPlanar,
+    HdrLinearPacked(f32),
+    HdrLinearPlanar(f32),
     PqU8,
     PqU16,
     PqF32,
@@ -240,6 +242,45 @@ fn dkl_absolute(primaries: CvvdpPrimaries) -> DklInput {
     }
 }
 
+fn classify_planar_color(
+    color: Option<&ColorSpace>,
+    has_hdr: bool,
+    display: DisplayModel,
+) -> MetricResult<AdmittedSpec> {
+    let Some(ColorSpace::Rgb {
+        primaries,
+        transfer: Transfer::Linear,
+        range: SignalRange::Full,
+        alpha: AlphaMode::None,
+        diffuse_white,
+        ..
+    }) = color
+    else {
+        return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+    };
+    let Some(cp) = map_primaries(*primaries) else {
+        return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+    };
+    match (display.eotf, *diffuse_white) {
+        (Eotf::Srgb, None) if !has_hdr => Ok(AdmittedSpec {
+            mode: DecodeMode::LinearPlanar,
+            dkl: dkl_relative(display, cp),
+            zero_copy_planar: true,
+        }),
+        // `Eotf::Linear` presets (`standard_hdr_linear*`) take physical cd/m²
+        // clamped to `[max(0.005, y_black), y_peak] + y_refl` (matching
+        // `Cvvdp::score_f32` / pycvvdp). Require an explicit `DiffuseWhite`
+        // anchor so unanchored SDR linear `[0, 1]` is never silently relabeled
+        // as `1500` or `10000` cd/m².
+        (Eotf::Linear, Some(dw)) => Ok(AdmittedSpec {
+            mode: DecodeMode::HdrLinearPlanar(dw.nits()),
+            dkl: dkl_absolute(cp),
+            zero_copy_planar: false,
+        }),
+        _ => fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY)),
+    }
+}
+
 fn classify_layout(
     layout: &FrameLayoutSpec,
     orientation: Orientation,
@@ -269,74 +310,55 @@ fn classify_layout(
                 return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
             };
             match (display.eotf, transfer, fmt.layout(), primaries) {
-                (
-                    Eotf::Srgb,
-                    Transfer::Srgb,
-                    SampleLayout::RGB8,
-                    Primaries::Bt709 | Primaries::DisplayP3,
-                ) if !has_hdr && diffuse_white.is_none() => Ok(AdmittedSpec {
-                    mode: DecodeMode::SrgbU8,
-                    dkl: dkl_relative(display, cp),
-                    zero_copy_planar: false,
-                }),
-                (
-                    Eotf::Srgb,
-                    Transfer::Srgb,
-                    SampleLayout::RGB16,
-                    Primaries::Bt709 | Primaries::DisplayP3,
-                ) if !has_hdr && diffuse_white.is_none() => Ok(AdmittedSpec {
-                    mode: DecodeMode::SrgbU16,
-                    dkl: dkl_relative(display, cp),
-                    zero_copy_planar: false,
-                }),
-                (
-                    Eotf::Srgb,
-                    Transfer::Srgb,
-                    SampleLayout::RGBF32,
-                    Primaries::Bt709 | Primaries::DisplayP3,
-                ) if !has_hdr && diffuse_white.is_none() => Ok(AdmittedSpec {
-                    mode: DecodeMode::SrgbF32,
-                    dkl: dkl_relative(display, cp),
-                    zero_copy_planar: false,
-                }),
-                (
-                    Eotf::Srgb,
-                    Transfer::Linear,
-                    SampleLayout::RGBF32,
-                    Primaries::Bt709 | Primaries::DisplayP3,
-                ) if !has_hdr && diffuse_white.is_none() => Ok(AdmittedSpec {
-                    mode: DecodeMode::LinearPacked,
-                    dkl: dkl_relative(display, cp),
-                    zero_copy_planar: false,
-                }),
+                (Eotf::Srgb, Transfer::Srgb, SampleLayout::RGB8, _)
+                    if !has_hdr && diffuse_white.is_none() =>
+                {
+                    Ok(AdmittedSpec {
+                        mode: DecodeMode::SrgbU8,
+                        dkl: dkl_relative(display, cp),
+                        zero_copy_planar: false,
+                    })
+                }
+                (Eotf::Srgb, Transfer::Srgb, SampleLayout::RGB16, _)
+                    if !has_hdr && diffuse_white.is_none() =>
+                {
+                    Ok(AdmittedSpec {
+                        mode: DecodeMode::SrgbU16,
+                        dkl: dkl_relative(display, cp),
+                        zero_copy_planar: false,
+                    })
+                }
+                (Eotf::Srgb, Transfer::Srgb, SampleLayout::RGBF32, _)
+                    if !has_hdr && diffuse_white.is_none() =>
+                {
+                    Ok(AdmittedSpec {
+                        mode: DecodeMode::SrgbF32,
+                        dkl: dkl_relative(display, cp),
+                        zero_copy_planar: false,
+                    })
+                }
+                (Eotf::Srgb, Transfer::Linear, SampleLayout::RGBF32, _)
+                    if !has_hdr && diffuse_white.is_none() =>
+                {
+                    Ok(AdmittedSpec {
+                        mode: DecodeMode::LinearPacked,
+                        dkl: dkl_relative(display, cp),
+                        zero_copy_planar: false,
+                    })
+                }
                 // ST 2084 PQ encodes absolute cd/m²; cLLI/mDCV and diffuse_white
                 // metadata do not alter the PQ code-value-to-luminance curve.
-                (
-                    Eotf::Pq,
-                    Transfer::Pq,
-                    SampleLayout::RGB8,
-                    Primaries::Bt2020 | Primaries::DisplayP3,
-                ) => Ok(AdmittedSpec {
+                (Eotf::Pq, Transfer::Pq, SampleLayout::RGB8, _) => Ok(AdmittedSpec {
                     mode: DecodeMode::PqU8,
                     dkl: dkl_absolute(cp),
                     zero_copy_planar: false,
                 }),
-                (
-                    Eotf::Pq,
-                    Transfer::Pq,
-                    SampleLayout::RGB16,
-                    Primaries::Bt2020 | Primaries::DisplayP3,
-                ) => Ok(AdmittedSpec {
+                (Eotf::Pq, Transfer::Pq, SampleLayout::RGB16, _) => Ok(AdmittedSpec {
                     mode: DecodeMode::PqU16,
                     dkl: dkl_absolute(cp),
                     zero_copy_planar: false,
                 }),
-                (
-                    Eotf::Pq,
-                    Transfer::Pq,
-                    SampleLayout::RGBF32,
-                    Primaries::Bt2020 | Primaries::DisplayP3,
-                ) => Ok(AdmittedSpec {
+                (Eotf::Pq, Transfer::Pq, SampleLayout::RGBF32, _) => Ok(AdmittedSpec {
                     mode: DecodeMode::PqF32,
                     dkl: dkl_absolute(cp),
                     zero_copy_planar: false,
@@ -373,16 +395,21 @@ fn classify_layout(
                     dkl: dkl_absolute(cp),
                     zero_copy_planar: false,
                 }),
-                (
-                    Eotf::Linear,
-                    Transfer::Linear,
-                    SampleLayout::RGBF32,
-                    Primaries::Bt709 | Primaries::DisplayP3 | Primaries::Bt2020,
-                ) if diffuse_white.is_none() => Ok(AdmittedSpec {
-                    mode: DecodeMode::LinearPacked,
-                    dkl: dkl_relative(display, cp),
-                    zero_copy_planar: false,
-                }),
+                // `Eotf::Linear` presets take physical cd/m²; require explicit
+                // `DiffuseWhite` anchor (e.g. `DiffuseWhite::BT2408` = 203 nits,
+                // or `DiffuseWhite::new(1.0)` for pre-scaled cd/m²).
+                (Eotf::Linear, Transfer::Linear, SampleLayout::RGBF32, _) => {
+                    let Some(dw) = diffuse_white else {
+                        return fail(
+                            MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY),
+                        );
+                    };
+                    Ok(AdmittedSpec {
+                        mode: DecodeMode::HdrLinearPacked(dw.nits()),
+                        dkl: dkl_absolute(cp),
+                        zero_copy_planar: false,
+                    })
+                }
                 _ => fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY)),
             }
         }
@@ -397,40 +424,7 @@ fn classify_layout(
             {
                 return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
             }
-            let Some(ColorSpace::Rgb {
-                primaries,
-                transfer: Transfer::Linear,
-                range: SignalRange::Full,
-                alpha: AlphaMode::None,
-                diffuse_white: None,
-                ..
-            }) = p.color()
-            else {
-                return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
-            };
-            let Some(cp) = map_primaries(*primaries) else {
-                return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
-            };
-            let ok = match display.eotf {
-                Eotf::Srgb => {
-                    !has_hdr && matches!(primaries, Primaries::Bt709 | Primaries::DisplayP3)
-                }
-                Eotf::Linear => {
-                    matches!(
-                        primaries,
-                        Primaries::Bt709 | Primaries::DisplayP3 | Primaries::Bt2020
-                    )
-                }
-                _ => false,
-            };
-            if !ok {
-                return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
-            }
-            Ok(AdmittedSpec {
-                mode: DecodeMode::LinearPlanar,
-                dkl: dkl_relative(display, cp),
-                zero_copy_planar: true,
-            })
+            classify_planar_color(p.color(), has_hdr, display)
         }
         _ => fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY)),
     }
@@ -514,40 +508,7 @@ fn classify_frame(
             {
                 return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
             }
-            let Some(ColorSpace::Rgb {
-                primaries,
-                transfer: Transfer::Linear,
-                range: SignalRange::Full,
-                alpha: AlphaMode::None,
-                diffuse_white: None,
-                ..
-            }) = p.color()
-            else {
-                return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
-            };
-            let Some(cp) = map_primaries(*primaries) else {
-                return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
-            };
-            let ok = match display.eotf {
-                Eotf::Srgb => {
-                    !has_hdr && matches!(primaries, Primaries::Bt709 | Primaries::DisplayP3)
-                }
-                Eotf::Linear => {
-                    matches!(
-                        primaries,
-                        Primaries::Bt709 | Primaries::DisplayP3 | Primaries::Bt2020
-                    )
-                }
-                _ => false,
-            };
-            if !ok {
-                return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
-            }
-            AdmittedSpec {
-                mode: DecodeMode::LinearPlanar,
-                dkl: dkl_relative(display, cp),
-                zero_copy_planar: true,
-            }
+            classify_planar_color(p.color(), has_hdr, display)?
         }
         _ => return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY)),
     };
@@ -823,6 +784,95 @@ fn extract_into_scratch<'a>(
                     scratch[0].push(lr);
                     scratch[1].push(lg);
                     scratch[2].push(lb);
+                }
+            }
+        }
+        (DecodeMode::HdrLinearPacked(scale_nits), FrameView::Packed(p)) => {
+            for y in 0..h as u32 {
+                if y & 63 == 0 {
+                    opts.checkpoint()?;
+                }
+                let row = p.row(y);
+                for px in row.as_chunks::<12>().0.iter().take(w) {
+                    let r = read_f32_ne(px, 0);
+                    let g = read_f32_ne(px, 4);
+                    let b = read_f32_ne(px, 8);
+                    let (nr, ng, nb) = (r * scale_nits, g * scale_nits, b * scale_nits);
+                    if !(r.is_finite()
+                        && g.is_finite()
+                        && b.is_finite()
+                        && nr.is_finite()
+                        && ng.is_finite()
+                        && nb.is_finite())
+                    {
+                        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+                    }
+                    scratch[0].push(display.eotf.forward(
+                        nr,
+                        display.y_peak,
+                        display.y_black,
+                        display.y_refl,
+                    ));
+                    scratch[1].push(display.eotf.forward(
+                        ng,
+                        display.y_peak,
+                        display.y_black,
+                        display.y_refl,
+                    ));
+                    scratch[2].push(display.eotf.forward(
+                        nb,
+                        display.y_peak,
+                        display.y_black,
+                        display.y_refl,
+                    ));
+                }
+            }
+        }
+        (DecodeMode::HdrLinearPlanar(scale_nits), FrameView::Planar(p)) => {
+            let ps = p.planes();
+            for c in 0..3 {
+                if let Ok(grid) = ps[c].try_sample_grid::<f32>() {
+                    for y in 0..h as u32 {
+                        if y & 63 == 0 {
+                            opts.checkpoint()?;
+                        }
+                        for &v in grid.row(y) {
+                            let nits = v * scale_nits;
+                            if !(v.is_finite() && nits.is_finite()) {
+                                return fail(
+                                    MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY),
+                                );
+                            }
+                            scratch[c].push(display.eotf.forward(
+                                nits,
+                                display.y_peak,
+                                display.y_black,
+                                display.y_refl,
+                            ));
+                        }
+                    }
+                } else {
+                    for y in 0..h as u32 {
+                        if y & 63 == 0 {
+                            opts.checkpoint()?;
+                        }
+                        let row = ps[c].row(y);
+                        for chunk in row.as_chunks::<4>().0.iter().take(w) {
+                            let v = read_f32_ne(chunk, 0);
+                            let nits = v * scale_nits;
+                            if !(v.is_finite() && nits.is_finite()) {
+                                return fail(
+                                    MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY),
+                                );
+                            }
+                            scratch[c].push(display.eotf.forward(
+                                nits,
+                                display.y_peak,
+                                display.y_black,
+                                display.y_refl,
+                            ));
+                        }
+                    }
                 }
             }
         }
