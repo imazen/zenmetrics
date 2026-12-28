@@ -1,9 +1,14 @@
-//! Optional zenpsy adapter. Native exact linear-sRGB input; XYB stays codec-specific.
+//! Optional zenpsy adapter. Supports BT.709, Display P3, and BT.2020 SDR
+//! (`RGB8`/`RGB16`/`RGBF32` sRGB and `RGBF32` linear packed or planar); XYB
+//! stays codec-specific.
 use crate::{
     JxlInput, MapRequest as NativeMaps, MargarineRef, MargarineScratch, Planes, RdoConfig,
     RdoError, RdoEvaluation, Rect,
 };
-use api::zenpixels::PixelRect;
+use api::zenpixels::{
+    AlphaMode, ColorSpace, Orientation, PixelRect, PlaneFormat, PlaneRole, Primaries, SampleLayout,
+    SampleType, SignalRange, Transfer,
+};
 use zenpsy_api::{self as api, helpers, *};
 
 const FAMILY: &str = "margarine";
@@ -94,8 +99,201 @@ fn assessment(result: RdoEvaluation, skip_scores: bool) -> MetricResult<helpers:
     values.extend([n.max, n.p1, n.p2, n.p3, n.p6]);
     helpers::Assessment::new(&SPECS, values, maps).map_err(|e| helpers::context(e, FAMILY))
 }
-// Preserve independent native planar pitches; only unsupported packed layouts
-// use the helper's explicit fallible extraction, then planarize a bounded input.
+const P3_TO_BT709: [[f32; 3]; 3] = match Primaries::DisplayP3.gamut_matrix_to(Primaries::Bt709) {
+    Some(m) => m,
+    None => unreachable!(),
+};
+const BT2020_TO_BT709: [[f32; 3]; 3] = match Primaries::Bt2020.gamut_matrix_to(Primaries::Bt709) {
+    Some(m) => m,
+    None => unreachable!(),
+};
+
+#[inline]
+fn srgb_f32_to_linear(v: f32) -> f32 {
+    let v = v.clamp(0.0, 1.0);
+    if v <= 0.04045 {
+        v * (1.0 / 12.92)
+    } else {
+        ((v + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn gamut_to_bt709(rgb: [f32; 3], primaries: Primaries) -> [f32; 3] {
+    let m = match primaries {
+        Primaries::Bt709 => return rgb,
+        Primaries::DisplayP3 => &P3_TO_BT709,
+        Primaries::Bt2020 => &BT2020_TO_BT709,
+        _ => unreachable!("validated primaries"),
+    };
+    let (r, g, b) = (f64::from(rgb[0]), f64::from(rgb[1]), f64::from(rgb[2]));
+    [
+        (f64::from(m[0][0]) * r + f64::from(m[0][1]) * g + f64::from(m[0][2]) * b) as f32,
+        (f64::from(m[1][0]) * r + f64::from(m[1][1]) * g + f64::from(m[1][2]) * b) as f32,
+        (f64::from(m[2][0]) * r + f64::from(m[2][1]) * g + f64::from(m[2][2]) * b) as f32,
+    ]
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassifiedKind {
+    Rgb8Srgb(Primaries),
+    Rgb16Srgb(Primaries),
+    RgbF32Srgb(Primaries),
+    RgbF32Linear(Primaries),
+    PlanarF32Linear(Primaries),
+}
+
+fn classify_color(color: &ColorSpace, is_planar: bool) -> MetricResult<(Primaries, Transfer)> {
+    let ColorSpace::Rgb {
+        primaries,
+        transfer,
+        range,
+        alpha,
+        diffuse_white,
+        ..
+    } = *color
+    else {
+        return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+    };
+    if range != SignalRange::Full
+        || alpha != AlphaMode::None
+        || diffuse_white.is_some()
+        || !matches!(
+            primaries,
+            Primaries::Bt709 | Primaries::DisplayP3 | Primaries::Bt2020
+        )
+    {
+        return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+    }
+    let transfer_ok = if is_planar {
+        transfer == Transfer::Linear
+    } else {
+        matches!(transfer, Transfer::Srgb | Transfer::Linear)
+    };
+    if !transfer_ok {
+        return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+    }
+    Ok((primaries, transfer))
+}
+
+fn classify_spec(spec: &FrameSpec, min_size: (u32, u32)) -> MetricResult<ClassifiedKind> {
+    let (w, h) = spec.size();
+    if w == 0 || h == 0 {
+        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+    }
+    if spec.orientation() != Orientation::Identity || spec.has_hdr() {
+        return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+    }
+    let kind = match spec.layout() {
+        FrameLayoutSpec::Packed(fmt) => {
+            let (prim, tf) = classify_color(fmt.color(), false)?;
+            match (fmt.layout(), tf) {
+                (SampleLayout::RGB8, Transfer::Srgb) => ClassifiedKind::Rgb8Srgb(prim),
+                (SampleLayout::RGB16, Transfer::Srgb) => ClassifiedKind::Rgb16Srgb(prim),
+                (SampleLayout::RGBF32, Transfer::Srgb) => ClassifiedKind::RgbF32Srgb(prim),
+                (SampleLayout::RGBF32, Transfer::Linear) => ClassifiedKind::RgbF32Linear(prim),
+                _ => {
+                    return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+                }
+            }
+        }
+        FrameLayoutSpec::Planar(p) => {
+            let roles = [PlaneRole::R, PlaneRole::G, PlaneRole::B];
+            if p.planes().len() != 3
+                || p.matrix_coefficients().is_some()
+                || p.signal_range().is_some_and(|r| r != SignalRange::Full)
+                || p.alpha_mode().is_some_and(|a| a != AlphaMode::None)
+                || p.planes()
+                    .iter()
+                    .enumerate()
+                    .any(|(i, pl)| *pl != PlaneFormat::new(roles[i], SampleType::F32))
+            {
+                return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+            }
+            let c = p.color().ok_or_else(|| {
+                whereat::at(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY))
+            })?;
+            let (prim, _) = classify_color(c, true)?;
+            ClassifiedKind::PlanarF32Linear(prim)
+        }
+        _ => return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY)),
+    };
+    if w < min_size.0 || h < min_size.1 {
+        return fail(MetricError::new(ErrorKind::TooSmall).with_metric(FAMILY));
+    }
+    Ok(kind)
+}
+
+fn classify_frame(frame: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<ClassifiedKind> {
+    let (w, h) = frame.size();
+    if w == 0 || h == 0 {
+        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+    }
+    if o.max_pixels()
+        .is_some_and(|cap| u64::from(w) * u64::from(h) > cap)
+    {
+        return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+    }
+    if !frame.hdr().is_empty() {
+        return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+    }
+    let kind = match frame {
+        FrameView::Packed(p) => {
+            if p.orientation() != Orientation::Identity {
+                return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+            }
+            let (prim, tf) = classify_color(p.format().color(), false)?;
+            match (p.format().layout(), tf) {
+                (SampleLayout::RGB8, Transfer::Srgb) => ClassifiedKind::Rgb8Srgb(prim),
+                (SampleLayout::RGB16, Transfer::Srgb) => ClassifiedKind::Rgb16Srgb(prim),
+                (SampleLayout::RGBF32, Transfer::Srgb) => ClassifiedKind::RgbF32Srgb(prim),
+                (SampleLayout::RGBF32, Transfer::Linear) => ClassifiedKind::RgbF32Linear(prim),
+                _ => {
+                    return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+                }
+            }
+        }
+        FrameView::Planar(p) => {
+            let roles = [PlaneRole::R, PlaneRole::G, PlaneRole::B];
+            if p.orientation() != Orientation::Identity
+                || p.planes().len() != 3
+                || p.matrix_coefficients().is_some()
+                || p.effective_range().is_some_and(|r| r != SignalRange::Full)
+                || p.effective_alpha().is_some_and(|a| a != AlphaMode::None)
+                || p.planes().iter().enumerate().any(|(i, pl)| {
+                    pl.width() != w
+                        || pl.height() != h
+                        || pl.format() != PlaneFormat::new(roles[i], SampleType::F32)
+                })
+            {
+                return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
+            }
+            let c = p.color().ok_or_else(|| {
+                whereat::at(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY))
+            })?;
+            let (prim, _) = classify_color(c, true)?;
+            ClassifiedKind::PlanarF32Linear(prim)
+        }
+        _ => return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY)),
+    };
+    if w < MIN_DIM.0 || h < MIN_DIM.1 {
+        return fail(MetricError::new(ErrorKind::TooSmall).with_metric(FAMILY));
+    }
+    Ok(kind)
+}
+
+#[inline]
+fn read_u16_ne(b: &[u8], off: usize) -> u16 {
+    u16::from_ne_bytes([b[off], b[off + 1]])
+}
+
+#[inline]
+fn read_f32_ne(b: &[u8], off: usize) -> f32 {
+    f32::from_ne_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+// Preserve independent native planar pitches for BT.709 linear; direct-convert
+// RGB16, RGBF32 sRGB, and wide-gamut Display P3 / BT.2020 into fallible planes.
 fn with_input<T>(
     frame: &FrameView<'_>,
     o: EvalOpts<'_>,
@@ -109,56 +307,193 @@ fn with_input_inner<T>(
     f: impl FnOnce(JxlInput<'_>) -> MetricResult<T>,
 ) -> MetricResult<T> {
     controls(o)?;
-    let input = helpers::validate_rgb(frame, o, (8, 8)).map_err(|e| helpers::context(e, FAMILY))?;
-    if let helpers::RgbInput::LinearPlanar(p) = input
-        && let [Some((r, sr)), Some((g, sg)), Some((b, sb))] =
-            [0, 1, 2].map(|c| p.planes()[c].as_strided())
-        && [sr, sg, sb].into_iter().all(|bytes| bytes % 4 == 0)
-        && let [Ok(r), Ok(g), Ok(b)] = [r, g, b].map(bytemuck::try_cast_slice::<u8, f32>)
-    {
+    let kind = classify_frame(frame, o)?;
+    if matches!(
+        kind,
+        ClassifiedKind::Rgb8Srgb(Primaries::Bt709)
+            | ClassifiedKind::RgbF32Linear(Primaries::Bt709)
+            | ClassifiedKind::PlanarF32Linear(Primaries::Bt709)
+    ) {
+        let input =
+            helpers::validate_rgb(frame, o, MIN_DIM).map_err(|e| helpers::context(e, FAMILY))?;
+        if let helpers::RgbInput::LinearPlanar(p) = input
+            && let [Some((r, sr)), Some((g, sg)), Some((b, sb))] =
+                [0, 1, 2].map(|c| p.planes()[c].as_strided())
+            && [sr, sg, sb].into_iter().all(|bytes| bytes % 4 == 0)
+            && let [Ok(r), Ok(g), Ok(b)] = [r, g, b].map(bytemuck::try_cast_slice::<u8, f32>)
+        {
+            let view = Planes::new(
+                [r, g, b],
+                p.width() as usize,
+                p.height() as usize,
+                [sr / 4, sg / 4, sb / 4],
+            )
+            .map_err(native)?;
+            return f(JxlInput::jxlrgb(view));
+        }
+        let data =
+            helpers::extract_rgb(frame, o, MIN_DIM).map_err(|e| helpers::context(e, FAMILY))?;
+        let n = data
+            .w
+            .checked_mul(data.h)
+            .ok_or_else(|| native(RdoError::InvalidInput("input overflow")))?;
+        let mut planes: [Vec<f32>; 3] = [
+            helpers::reserved(n)?,
+            helpers::reserved(n)?,
+            helpers::reserved(n)?,
+        ];
+        match data.data {
+            helpers::RgbData::Srgb(v) => {
+                for p in v.as_chunks::<3>().0 {
+                    for c in 0..3 {
+                        planes[c].push(crate::opsin::srgb_to_linear(p[c]));
+                    }
+                }
+            }
+            helpers::RgbData::Linear(v) => {
+                for p in v.as_chunks::<3>().0 {
+                    for c in 0..3 {
+                        planes[c].push(p[c]);
+                    }
+                }
+            }
+            _ => return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY)),
+        }
         let view = Planes::new(
-            [r, g, b],
-            p.width() as usize,
-            p.height() as usize,
-            [sr / 4, sg / 4, sb / 4],
+            planes.each_ref().map(Vec::as_slice),
+            data.w,
+            data.h,
+            [data.w; 3],
         )
         .map_err(native)?;
+        o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
         return f(JxlInput::jxlrgb(view));
     }
-    let data = helpers::extract_rgb(frame, o, (8, 8)).map_err(|e| helpers::context(e, FAMILY))?;
-    let n = data
-        .w
-        .checked_mul(data.h)
+
+    let (w_u32, h_u32) = frame.size();
+    let (w, h) = (w_u32 as usize, h_u32 as usize);
+    let n = w
+        .checked_mul(h)
         .ok_or_else(|| native(RdoError::InvalidInput("input overflow")))?;
     let mut planes: [Vec<f32>; 3] = [
         helpers::reserved(n)?,
         helpers::reserved(n)?,
         helpers::reserved(n)?,
     ];
-    match data.data {
-        helpers::RgbData::Srgb(v) => {
-            for p in v.as_chunks::<3>().0 {
-                for c in 0..3 {
-                    planes[c].push(crate::opsin::srgb_to_linear(p[c]));
+    match (kind, frame) {
+        (ClassifiedKind::Rgb8Srgb(prim), FrameView::Packed(p)) => {
+            for y in 0..h_u32 {
+                if y & 63 == 0 {
+                    o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
+                }
+                for px in p.row(y).as_chunks::<3>().0.iter().take(w) {
+                    let lin = [
+                        crate::opsin::srgb_to_linear(px[0]),
+                        crate::opsin::srgb_to_linear(px[1]),
+                        crate::opsin::srgb_to_linear(px[2]),
+                    ];
+                    let out = gamut_to_bt709(lin, prim);
+                    planes[0].push(out[0]);
+                    planes[1].push(out[1]);
+                    planes[2].push(out[2]);
                 }
             }
         }
-        helpers::RgbData::Linear(v) => {
-            for p in v.as_chunks::<3>().0 {
-                for c in 0..3 {
-                    planes[c].push(p[c]);
+        (ClassifiedKind::Rgb16Srgb(prim), FrameView::Packed(p)) => {
+            const INV: f32 = 1.0 / 65_535.0;
+            for y in 0..h_u32 {
+                if y & 63 == 0 {
+                    o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
+                }
+                for px in p.row(y).as_chunks::<6>().0.iter().take(w) {
+                    let lin = [
+                        srgb_f32_to_linear(f32::from(read_u16_ne(px, 0)) * INV),
+                        srgb_f32_to_linear(f32::from(read_u16_ne(px, 2)) * INV),
+                        srgb_f32_to_linear(f32::from(read_u16_ne(px, 4)) * INV),
+                    ];
+                    let out = gamut_to_bt709(lin, prim);
+                    planes[0].push(out[0]);
+                    planes[1].push(out[1]);
+                    planes[2].push(out[2]);
+                }
+            }
+        }
+        (ClassifiedKind::RgbF32Srgb(prim), FrameView::Packed(p)) => {
+            for y in 0..h_u32 {
+                if y & 63 == 0 {
+                    o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
+                }
+                for px in p.row(y).as_chunks::<12>().0.iter().take(w) {
+                    let r = read_f32_ne(px, 0);
+                    let g = read_f32_ne(px, 4);
+                    let b = read_f32_ne(px, 8);
+                    if !(r.is_finite() && g.is_finite() && b.is_finite()) {
+                        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+                    }
+                    let lin = [
+                        srgb_f32_to_linear(r),
+                        srgb_f32_to_linear(g),
+                        srgb_f32_to_linear(b),
+                    ];
+                    let out = gamut_to_bt709(lin, prim);
+                    planes[0].push(out[0]);
+                    planes[1].push(out[1]);
+                    planes[2].push(out[2]);
+                }
+            }
+        }
+        (ClassifiedKind::RgbF32Linear(prim), FrameView::Packed(p)) => {
+            for y in 0..h_u32 {
+                if y & 63 == 0 {
+                    o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
+                }
+                for px in p.row(y).as_chunks::<12>().0.iter().take(w) {
+                    let r = read_f32_ne(px, 0);
+                    let g = read_f32_ne(px, 4);
+                    let b = read_f32_ne(px, 8);
+                    if !(r.is_finite() && g.is_finite() && b.is_finite()) {
+                        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+                    }
+                    let out = gamut_to_bt709([r, g, b], prim);
+                    if !(out[0].is_finite() && out[1].is_finite() && out[2].is_finite()) {
+                        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+                    }
+                    planes[0].push(out[0]);
+                    planes[1].push(out[1]);
+                    planes[2].push(out[2]);
+                }
+            }
+        }
+        (ClassifiedKind::PlanarF32Linear(prim), FrameView::Planar(p)) => {
+            let ps = p.planes();
+            for y in 0..h_u32 {
+                if y & 63 == 0 {
+                    o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
+                }
+                let r_row = ps[0].row(y);
+                let g_row = ps[1].row(y);
+                let b_row = ps[2].row(y);
+                for x in 0..w {
+                    let off = x * 4;
+                    let r = read_f32_ne(r_row, off);
+                    let g = read_f32_ne(g_row, off);
+                    let b = read_f32_ne(b_row, off);
+                    if !(r.is_finite() && g.is_finite() && b.is_finite()) {
+                        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+                    }
+                    let out = gamut_to_bt709([r, g, b], prim);
+                    if !(out[0].is_finite() && out[1].is_finite() && out[2].is_finite()) {
+                        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+                    }
+                    planes[0].push(out[0]);
+                    planes[1].push(out[1]);
+                    planes[2].push(out[2]);
                 }
             }
         }
         _ => return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY)),
     }
-    let view = Planes::new(
-        planes.each_ref().map(Vec::as_slice),
-        data.w,
-        data.h,
-        [data.w; 3],
-    )
-    .map_err(native)?;
+    let view = Planes::new(planes.each_ref().map(Vec::as_slice), w, h, [w; 3]).map_err(native)?;
     o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
     f(JxlInput::jxlrgb(view))
 }
@@ -213,10 +548,20 @@ fn unpack_bytes(spec: &FrameSpec, w: u64, h: u64) -> (u64, u64) {
     }
     let planes_live = 12u64.saturating_mul(px);
     let extracted = match spec.layout() {
-        FrameLayoutSpec::Packed(fmt) if fmt.layout() == api::zenpixels::SampleLayout::RGB8 => {
+        FrameLayoutSpec::Packed(fmt)
+            if fmt.layout() == SampleLayout::RGB8 && *fmt.color() == ColorSpace::SRGB =>
+        {
             3u64.saturating_mul(px)
         }
-        _ => 12u64.saturating_mul(px),
+        FrameLayoutSpec::Packed(fmt)
+            if fmt.layout() == SampleLayout::RGBF32 && *fmt.color() == ColorSpace::LINEAR_SRGB =>
+        {
+            12u64.saturating_mul(px)
+        }
+        FrameLayoutSpec::Planar(_) if spec.is_linear_srgb_f32_planar() => 12u64.saturating_mul(px),
+        // Direct conversion paths (RGB16 sRGB, RGBF32 sRGB, and wide-gamut
+        // Display P3 / BT.2020) write directly into `planes` without `extract_rgb`.
+        _ => 0,
     };
     (planes_live.saturating_add(extracted), planes_live)
 }
@@ -334,14 +679,14 @@ fn plan_margarine(
 ) -> MetricResult<ResourcePlan> {
     match op {
         OperationKind::Evaluate => {
-            validate_standard_rgb_spec(query.reference(), MIN_DIM).map_err(tag_family)?;
-            validate_standard_rgb_spec(query.effective_candidate(), MIN_DIM).map_err(tag_family)?;
+            classify_spec(query.reference(), MIN_DIM)?;
+            classify_spec(query.effective_candidate(), MIN_DIM)?;
         }
         OperationKind::PrepareReference => {
-            validate_standard_rgb_spec(query.reference(), MIN_DIM).map_err(tag_family)?;
+            classify_spec(query.reference(), MIN_DIM)?;
         }
         OperationKind::WarmEvaluate | OperationKind::WarmRegionEvaluate { .. } => {
-            validate_standard_rgb_spec(query.effective_candidate(), MIN_DIM).map_err(tag_family)?;
+            classify_spec(query.effective_candidate(), MIN_DIM)?;
         }
         OperationKind::PrepareRegion { .. } => {}
         _ => return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY)),
