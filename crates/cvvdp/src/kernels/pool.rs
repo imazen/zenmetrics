@@ -265,6 +265,15 @@ pub fn met2jod(q: f32) -> f32 {
 /// ```
 #[must_use]
 pub fn do_pooling_and_jod_still_3ch(q_per_ch: &[[f32; 3]]) -> f32 {
+    do_pooling_still_3ch_with_distortion(q_per_ch).0
+}
+
+/// Apply the full cvvdp pool + JOD pipeline for a STILL image (`is_image = true`,
+/// 3 channels) and return `(jod, distortion)` where `distortion = Q_tc * IMAGE_INT`
+/// is the pre-JOD pooled distortion (`0.0` = identical, lower is better).
+#[must_use]
+#[cfg_attr(not(feature = "zenpsy"), allow(dead_code))]
+pub(crate) fn do_pooling_still_3ch_with_distortion(q_per_ch: &[[f32; 3]]) -> (f32, f32) {
     let n_levels = q_per_ch.len();
     assert!(n_levels >= 1, "need at least one pyramid level");
 
@@ -284,7 +293,7 @@ pub fn do_pooling_and_jod_still_3ch(q_per_ch: &[[f32; 3]]) -> f32 {
 
     let q_tc = lp_norm_sum(&q_sc, BETA_CH);
     let q = q_tc * IMAGE_INT;
-    met2jod(q)
+    (met2jod(q), q)
 }
 
 /// Apply the full cvvdp pool + JOD pipeline for a VIDEO with 4

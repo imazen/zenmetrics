@@ -6,13 +6,15 @@ use zenpsy_api::zenpixels::{
     ColorSpace, PixelRect, PlanarView, PlaneFormat, PlaneRole, PlaneView, SampleStride, SampleType,
 };
 use zenpsy_api::{
-    DynPrepareReference, Erased, ErrorKind, EvalOpts, Evaluation, FrameView, MetricError,
-    PatchDecision, PatchSession, WarmReference, fail, prepare_reference,
+    DynPrepareReference, Erased, ErrorKind, EvalOpts, Evaluation, FrameView, InputFormatPreference,
+    Metric, MetricError, PatchDecision, PatchSession, StageDecision, StagedPatchSession,
+    WarmReference, fail, prepare_reference,
 };
 use zenpsy_testkit::{
     MetricProfile, assert_conformance, check_erased_resource_plan, check_map_semantics,
-    check_metric, check_patch_resource_plan, check_prepared, check_prepared_erased,
-    check_prepared_resource_plan, check_resource_plan,
+    check_max_threads_one, check_metric, check_patch_resource_plan, check_prepared,
+    check_prepared_erased, check_prepared_resource_plan, check_resource_plan,
+    check_staged_patch_session,
 };
 
 fn mk_frame(buf: &[Vec<f32>; 3], w: u32, h: u32) -> FrameView<'_> {
@@ -142,12 +144,18 @@ fn cvvdp_passes_zenpsy_testkit_and_patch_session_conformance() {
         DisplayPreset::StandardFhd,
     ] {
         let mut m = Cvvdp::new(preset);
+        assert_eq!(
+            m.preferred_input_format(),
+            InputFormatPreference::LinearRgbF32Planar
+        );
         assert_conformance(check_metric(&mut m, &profile));
+        assert_conformance(check_max_threads_one(&mut m, &profile));
         assert_conformance(check_prepared(&mut m, &profile));
         assert_conformance(check_prepared_erased(
             &Erased::new(Cvvdp::new(preset)).enable_sync().enable_patch(),
             &profile,
         ));
+        assert_conformance(check_staged_patch_session(&m, &profile, 1e-6));
         assert_conformance(check_resource_plan(&m, &profile));
         assert_conformance(check_prepared_resource_plan(&m, &profile));
         assert_conformance(check_patch_resource_plan(&m, &profile));
@@ -158,15 +166,21 @@ fn cvvdp_passes_zenpsy_testkit_and_patch_session_conformance() {
         check_patch_fixture(preset);
     }
 
-    // Spatial adapter (supports "diffmap"; refuses max_threads under feature = "parallel").
+    // Spatial adapter (supports "diffmap", cvvdp.distortion, and max_threads(Some(1))).
     let spatial_profile = MetricProfile::new()
         .with_min_size((8, 8))
         .with_sample_size((64, 64))
         .with_primary_map(Some(MAP_KEY))
-        .with_scalar_keys(&[SCORE_KEY])
-        .with_max_threads(Some(!cfg!(feature = "parallel")))
+        .with_scalar_keys(&[SCORE_KEY, DISTORTION_KEY])
+        .with_max_threads(Some(true))
         .with_deterministic(true);
     let mut spatial = CvvdpSpatial::default();
+    assert_eq!(
+        spatial.preferred_input_format(),
+        InputFormatPreference::LinearRgbF32Planar
+    );
+    assert_conformance(check_metric(&mut spatial, &spatial_profile));
+    assert_conformance(check_max_threads_one(&mut spatial, &spatial_profile));
     assert_conformance(check_map_semantics(&mut spatial, &spatial_profile));
     assert_conformance(check_resource_plan(&spatial, &spatial_profile));
     assert_conformance(check_prepared_resource_plan(&spatial, &spatial_profile));
@@ -633,7 +647,7 @@ fn closed_form_resource_plans_exact_retained_and_context_init() {
         .unwrap();
     assert!(matches!(
         pplan.eval_scratch().host(),
-        MemoryAmount::Exact(_)
+        MemoryAmount::Bounded { .. }
     ));
 
     // Spatial CvvdpSpatial: exact retained, feature-gated context_init, exact owned map output.
@@ -655,7 +669,7 @@ fn closed_form_resource_plans_exact_retained_and_context_init() {
         .unwrap();
     let expected_map_out = u64::from(w) * u64::from(h) * 4
         + size_of::<zenpsy_api::helpers::MapData>() as u64
-        + size_of::<(zenpsy_api::ScoreSpec, f64)>() as u64;
+        + 2 * size_of::<(zenpsy_api::ScoreSpec, f64)>() as u64;
     assert_eq!(
         sp_own.output().host(),
         MemoryAmount::Exact(expected_map_out)
@@ -691,9 +705,14 @@ fn cvvdp_declares_score_scale_and_density_map_semantics() {
 
     let sp = CvvdpSpatial::new(DisplayPreset::Standard4k);
     let sp_scores = sp.score_specs();
-    assert_eq!(sp_scores.len(), 1);
+    assert_eq!(sp_scores.len(), 2);
     assert_eq!(sp_scores[0].key(), SCORE_KEY);
     assert_eq!(sp_scores[0].scale(), ScoreScale::Psychophysical);
+    assert_eq!(sp_scores[1].key(), DISTORTION_KEY);
+    assert_eq!(sp_scores[1].direction(), Direction::Lower);
+    assert_eq!(sp_scores[1].perfect(), Some(0.0));
+    assert_eq!(sp_scores[1].scale(), ScoreScale::LinearEnergy);
+    assert_eq!(sp_scores[1].spatial_pooling(), SpatialPooling::Lp(2));
     let sp_maps = sp.map_specs();
     assert_eq!(sp_maps.len(), 1);
     assert_eq!(sp_maps[0].key(), MAP_KEY);
@@ -2002,5 +2021,419 @@ fn cvvdp_zenpsy_hdr_p3_and_rgb16_match_native_and_fail_closed() {
     assert!(
         oor_jod.is_finite(),
         "out-of-range HLG f32 gave non-finite {oor_jod}"
+    );
+}
+
+#[test]
+fn cvvdp_staged_zero_alloc_spatial_distortion_max_threads_and_evaluate_shared() {
+    use core::num::NonZeroUsize;
+    use zenpsy_api::{
+        FrameSpec, OutputDelivery, PreparePatchSession, PrepareReference, ResourceQuery,
+    };
+
+    let (w, h) = (128u32, 96u32);
+    let n = (w * h) as usize;
+    let mk = |seed: usize| -> [Vec<f32>; 3] {
+        core::array::from_fn(|c| {
+            (0..n)
+                .map(|i| 0.1 + (((i * 37 + c * 73 + seed * 19) % 251) as f32) / 300.0)
+                .collect()
+        })
+    };
+    let r_buf = mk(1);
+    let b_buf = mk(2);
+    let p1_buf = mk(3);
+    let p2_buf = mk(4);
+    let rv = mk_frame(&r_buf, w, h);
+    let bv = mk_frame(&b_buf, w, h);
+    let p1v = mk_frame(&p1_buf, w, h);
+    let p2v = mk_frame(&p2_buf, w, h);
+
+    // 1. StagedPatchSession steady-state zero-alloc, plan_patch bound, OOB check, unwind rollback.
+    let metric = Cvvdp::new(DisplayPreset::Standard4k);
+    let raw_prep = metric.warm_reference(&rv, EvalOpts::new()).unwrap();
+    let mut sess = raw_prep.warm_patch_session(&bv, EvalOpts::new()).unwrap();
+    let rect = PixelRect::new(17, 13, 31, 29);
+    let patch1 = p1v.crop(rect).unwrap();
+    let patch2 = p2v.crop(rect).unwrap();
+
+    // First stage + commit stays within plan_patch upper bound.
+    let q = ResourceQuery::new(FrameSpec::from_frame(&rv))
+        .with_candidate(FrameSpec::from_frame(&patch1))
+        .with_delivery(OutputDelivery::Lending);
+    let plan = sess.plan_patch(rect, &q).unwrap();
+    let bound = plan.eval_scratch().host().upper_bound_bytes().unwrap();
+    let first_stage = allocation_counter::measure(|| {
+        sess.stage_patch(rect, &patch1, EvalOpts::new(), &mut |_| {
+            Ok(StageDecision::KeepAsBest)
+        })
+        .unwrap();
+        sess.commit_staged().unwrap();
+    });
+    assert!(
+        first_stage.bytes_max as u64 <= bound,
+        "first stage_patch peak {} > plan_patch bound {bound}",
+        first_stage.bytes_max
+    );
+
+    // Steady-state stage_patch + commit_staged + try_patch allocate 0 bytes.
+    let steady = allocation_counter::measure(|| {
+        sess.stage_patch(rect, &patch2, EvalOpts::new(), &mut |_| {
+            Ok(StageDecision::KeepAsBest)
+        })
+        .unwrap();
+        sess.stage_patch(rect, &patch1, EvalOpts::new(), &mut |_| {
+            Ok(StageDecision::Discard)
+        })
+        .unwrap();
+        sess.commit_staged().unwrap();
+        sess.try_patch(rect, &patch1, EvalOpts::new(), &mut |_| {
+            Ok(PatchDecision::Rollback)
+        })
+        .unwrap();
+    });
+    assert_eq!(
+        steady.count_total, 0,
+        "steady-state CvvdpPatchSession allocated {} times",
+        steady.count_total
+    );
+
+    // Out-of-bounds patch rect fails DimensionMismatch without disturbing staged state.
+    let mut base_jod = 0.0;
+    sess.with_current(&mut |e| {
+        base_jod = e.primary_score().unwrap().value;
+        Ok(())
+    })
+    .unwrap();
+    sess.stage_patch(rect, &patch1, EvalOpts::new(), &mut |_| {
+        Ok(StageDecision::KeepAsBest)
+    })
+    .unwrap();
+    let oob = PixelRect::new(w, 0, 16, 16);
+    assert_eq!(
+        sess.stage_patch(
+            oob,
+            &rv.crop(PixelRect::new(0, 0, 16, 16)).unwrap(),
+            EvalOpts::new(),
+            &mut |_| { Ok(StageDecision::KeepAsBest) }
+        )
+        .err()
+        .unwrap()
+        .error()
+        .kind(),
+        ErrorKind::DimensionMismatch
+    );
+    assert!(sess.has_staged());
+
+    // Unwind safety: panic inside decide rolls back cleanly.
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = sess.try_patch(rect, &patch2, EvalOpts::new(), &mut |_| {
+            panic!("simulated decide unwind");
+        });
+    }));
+    assert!(panicked.is_err());
+    assert!(sess.has_staged());
+    sess.with_current(&mut |e| {
+        assert_eq!(
+            e.primary_score().unwrap().value.to_bits(),
+            base_jod.to_bits()
+        );
+        Ok(())
+    })
+    .unwrap();
+
+    // 2. PreparedCvvdp::evaluate_shared concurrent parity across threads.
+    let mut prep_inc = prepare_reference(&metric, &rv, EvalOpts::new()).unwrap();
+    let exp_b = prep_inc.score(&bv, EvalOpts::new()).unwrap();
+    let exp_p1 = prep_inc.score(&p1v, EvalOpts::new()).unwrap();
+    let exp_b_pair = (
+        exp_b.score(SCORE_KEY).unwrap().value.to_bits(),
+        exp_b.score(DISTORTION_KEY).unwrap().value.to_bits(),
+    );
+    let exp_p1_pair = (
+        exp_p1.score(SCORE_KEY).unwrap().value.to_bits(),
+        exp_p1.score(DISTORTION_KEY).unwrap().value.to_bits(),
+    );
+    std::thread::scope(|scope| {
+        let p_ref = &prep_inc;
+        let bv_ref = &bv;
+        let p1v_ref = &p1v;
+        let h1 = scope.spawn(move || {
+            let out = p_ref.score_shared(bv_ref, EvalOpts::new()).unwrap();
+            (
+                out.score(SCORE_KEY).unwrap().value.to_bits(),
+                out.score(DISTORTION_KEY).unwrap().value.to_bits(),
+            )
+        });
+        let h2 = scope.spawn(move || {
+            let out = p_ref.score_shared(p1v_ref, EvalOpts::new()).unwrap();
+            (
+                out.score(SCORE_KEY).unwrap().value.to_bits(),
+                out.score(DISTORTION_KEY).unwrap().value.to_bits(),
+            )
+        });
+        assert_eq!(h1.join().unwrap(), exp_b_pair);
+        assert_eq!(h2.join().unwrap(), exp_p1_pair);
+    });
+
+    // 3. CvvdpSpatial: emits cvvdp.distortion, honors max_threads(Some(1)) bit-identically,
+    // and evaluate_shared matches exclusive evaluate bit-identically (with and without map).
+    let spatial = CvvdpSpatial::new(DisplayPreset::Standard4k);
+    let q1 = ResourceQuery::new(FrameSpec::from_frame(&rv)).with_max_threads(NonZeroUsize::MIN);
+    let p1_plan = spatial.plan_resources(&q1).unwrap();
+    assert_eq!(p1_plan.max_scaling_threads(), 1);
+    assert_eq!(p1_plan.context_init(), zenpsy_api::MemoryFootprint::ZERO);
+
+    let mut prep_sp = spatial.warm_reference(&rv, EvalOpts::new()).unwrap();
+    let def_sp = prep_sp
+        .evaluate(&bv, EvalOpts::new().with_map(MAP_KEY))
+        .unwrap();
+    let ser_sp = prep_sp
+        .evaluate(
+            &bv,
+            EvalOpts::new()
+                .with_map(MAP_KEY)
+                .with_max_threads(NonZeroUsize::MIN),
+        )
+        .unwrap();
+    let sh_sp = prep_sp
+        .evaluate_shared(
+            &bv,
+            EvalOpts::new()
+                .with_map(MAP_KEY)
+                .with_max_threads(NonZeroUsize::MIN),
+        )
+        .unwrap();
+
+    for (label, got) in [("serial", &ser_sp), ("shared", &sh_sp)] {
+        assert_eq!(
+            got.score(SCORE_KEY).unwrap().value.to_bits(),
+            def_sp.score(SCORE_KEY).unwrap().value.to_bits(),
+            "{label} JOD mismatch"
+        );
+        assert_eq!(
+            got.score(DISTORTION_KEY).unwrap().value.to_bits(),
+            def_sp.score(DISTORTION_KEY).unwrap().value.to_bits(),
+            "{label} distortion mismatch"
+        );
+        let dm_d = def_sp.map(MAP_KEY).unwrap();
+        let dm_g = got.map(MAP_KEY).unwrap();
+        for y in 0..h {
+            assert_eq!(dm_g.f32_row(y).unwrap(), dm_d.f32_row(y).unwrap());
+        }
+    }
+    let sp_dist = def_sp.score(DISTORTION_KEY).unwrap().value;
+    let inc_dist = exp_b.score(DISTORTION_KEY).unwrap().value;
+    assert!(
+        (sp_dist - inc_dist).abs() < 1e-3,
+        "CvvdpSpatial distortion {sp_dist} vs Cvvdp distortion {inc_dist}"
+    );
+
+    // 4. PreparedCvvdpSpatial is Send + Sync and evaluate_shared works concurrently
+    // across threads even after release_scratch().
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<cvvdp::zenpsy::PreparedCvvdp>();
+    assert_send_sync::<cvvdp::zenpsy::PreparedCvvdpSpatial>();
+
+    let def_sp_p1 = prep_sp
+        .evaluate(&p1v, EvalOpts::new().with_map(MAP_KEY))
+        .unwrap();
+    prep_sp.release_scratch();
+    std::thread::scope(|scope| {
+        let sp_ref = &prep_sp;
+        let bv_ref = &bv;
+        let p1v_ref = &p1v;
+        let h1 = scope.spawn(move || {
+            sp_ref
+                .evaluate_shared(bv_ref, EvalOpts::new().with_map(MAP_KEY))
+                .unwrap()
+        });
+        let h2 = scope.spawn(move || {
+            sp_ref
+                .evaluate_shared(
+                    p1v_ref,
+                    EvalOpts::new()
+                        .with_map(MAP_KEY)
+                        .with_max_threads(NonZeroUsize::MIN),
+                )
+                .unwrap()
+        });
+        let g1 = h1.join().unwrap();
+        let g2 = h2.join().unwrap();
+        assert_eq!(
+            g1.score(SCORE_KEY).unwrap().value.to_bits(),
+            def_sp.score(SCORE_KEY).unwrap().value.to_bits()
+        );
+        assert_eq!(
+            g1.score(DISTORTION_KEY).unwrap().value.to_bits(),
+            def_sp.score(DISTORTION_KEY).unwrap().value.to_bits()
+        );
+        assert_eq!(
+            g2.score(SCORE_KEY).unwrap().value.to_bits(),
+            def_sp_p1.score(SCORE_KEY).unwrap().value.to_bits()
+        );
+        assert_eq!(
+            g2.score(DISTORTION_KEY).unwrap().value.to_bits(),
+            def_sp_p1.score(DISTORTION_KEY).unwrap().value.to_bits()
+        );
+    });
+
+    // 5. stage_patch unwind safety preserves both committed and prior staged state.
+    let mut sess_stage_unwind = raw_prep.warm_patch_session(&bv, EvalOpts::new()).unwrap();
+    let expected_after_p1 = sess_stage_unwind
+        .probe_patch(rect, &patch1, EvalOpts::new())
+        .unwrap();
+    sess_stage_unwind
+        .stage_patch(rect, &patch1, EvalOpts::new(), &mut |_| {
+            Ok(StageDecision::KeepAsBest)
+        })
+        .unwrap();
+    let panicked_stage = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = sess_stage_unwind.stage_patch(rect, &patch2, EvalOpts::new(), &mut |_| {
+            panic!("simulated stage_patch decide unwind");
+        });
+    }));
+    assert!(panicked_stage.is_err());
+    assert!(sess_stage_unwind.has_staged());
+    sess_stage_unwind.commit_staged().unwrap();
+    sess_stage_unwind
+        .with_current(&mut |e| {
+            assert_eq!(
+                e.score(SCORE_KEY).unwrap().value.to_bits(),
+                expected_after_p1.score(SCORE_KEY).unwrap().value.to_bits()
+            );
+            assert_eq!(
+                e.score(DISTORTION_KEY).unwrap().value.to_bits(),
+                expected_after_p1
+                    .score(DISTORTION_KEY)
+                    .unwrap()
+                    .value
+                    .to_bits()
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    // 6. CvvdpSpatial::evaluate_shared peak heap stays within plan_eval upper bound
+    // across sizes, thread caps, and map settings, and concurrency > 1 raises estimate.
+    for (tw, th) in [(64u32, 64u32), (128u32, 96u32)] {
+        let mk_sz = |seed: u32| -> [Vec<f32>; 3] {
+            core::array::from_fn(|c| {
+                (0..(tw * th) as usize)
+                    .map(|i| {
+                        let v = ((i as u32)
+                            .wrapping_mul(2_654_435_761)
+                            .wrapping_add(seed * 97 + c as u32 * 31)
+                            >> 24) as f32
+                            / 255.0;
+                        0.05 + 0.9 * v
+                    })
+                    .collect()
+            })
+        };
+        let ra = mk_sz(11);
+        let rb = mk_sz(12);
+        let rav = mk_frame(&ra, tw, th);
+        let rbv = mk_frame(&rb, tw, th);
+        let prep_check = spatial.warm_reference(&rav, EvalOpts::new()).unwrap();
+        let spec_sz = FrameSpec::from_frame(&rbv);
+
+        // Concurrency > 1 raises the WarmEvaluate estimate above concurrency == 1.
+        let q_c1 = ResourceQuery::new(spec_sz.clone()).with_max_threads(NonZeroUsize::MIN);
+        let q_c4 = ResourceQuery::new(spec_sz.clone())
+            .with_max_threads(NonZeroUsize::MIN)
+            .with_concurrency(NonZeroUsize::new(4).unwrap());
+        let plan_c1 = prep_check.plan_eval(&q_c1).unwrap();
+        let plan_c4 = prep_check.plan_eval(&q_c4).unwrap();
+        assert!(
+            plan_c4.eval_scratch().host().estimate_bytes().unwrap()
+                > plan_c1.eval_scratch().host().estimate_bytes().unwrap(),
+            "concurrency=4 estimate must include shared candidate buffers"
+        );
+        assert_eq!(
+            plan_c4.eval_scratch().host().upper_bound_bytes(),
+            plan_c1.eval_scratch().host().upper_bound_bytes(),
+        );
+
+        for want_map in [false, true] {
+            for cap in [None, Some(1usize), Some(2usize)] {
+                let mut q = ResourceQuery::new(spec_sz.clone());
+                let mut opts = EvalOpts::new();
+                if want_map {
+                    q = q.with_map(MAP_KEY);
+                    opts = opts.with_map(MAP_KEY);
+                }
+                if let Some(n) = cap {
+                    let nz = NonZeroUsize::new(n).unwrap();
+                    q = q.with_max_threads(nz);
+                    opts = opts.with_max_threads(nz);
+                }
+                let plan = prep_check.plan_eval(&q).unwrap();
+                if cap.is_some() {
+                    assert_eq!(plan.max_scaling_threads(), 1);
+                }
+                let budget = plan.eval_scratch().host().upper_bound_bytes().unwrap()
+                    + plan.output().host().upper_bound_bytes().unwrap();
+                let info = allocation_counter::measure(|| {
+                    let out = prep_check.evaluate_shared(&rbv, opts).unwrap();
+                    core::hint::black_box(out);
+                });
+                assert!(
+                    (info.bytes_max as u64) <= budget,
+                    "CvvdpSpatial::evaluate_shared {tw}x{th} map={want_map} cap={cap:?} peak {} > plan budget {budget}",
+                    info.bytes_max
+                );
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cvvdp_spatial_max_threads_two_never_spawns_extra_workers() {
+    use core::num::NonZeroUsize;
+    const CHILD_ENV: &str = "CVVDP_SPATIAL_MAX_THREADS_2_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let (w, h) = (256u32, 256u32);
+        let mk = |bias: f32| -> [Vec<f32>; 3] {
+            core::array::from_fn(|c| vec![bias + c as f32 * 0.05; (w * h) as usize])
+        };
+        let ra = mk(0.2);
+        let rb = mk(0.3);
+        let rav = mk_frame(&ra, w, h);
+        let rbv = mk_frame(&rb, w, h);
+        let mut spatial = CvvdpSpatial::new(DisplayPreset::Standard4k);
+        let opts = EvalOpts::new().with_max_threads(NonZeroUsize::new(2).unwrap());
+        let out = spatial.evaluate(&rav, &rbv, opts).unwrap();
+        assert!(out.score(SCORE_KEY).unwrap().value.is_finite());
+        let status = std::fs::read_to_string("/proc/self/status").unwrap();
+        let threads: usize = status
+            .lines()
+            .find_map(|l| l.strip_prefix("Threads:"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            threads <= 2,
+            "CvvdpSpatial with max_threads(2) spawned {threads} threads"
+        );
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "cvvdp_spatial_max_threads_two_never_spawns_extra_workers",
+            "--test-threads=1",
+        ])
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child process failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
 }

@@ -85,7 +85,7 @@ rust-version = "1.93"
 [workspace.dependencies]
 # Workspace member crates (in-tree).
 butteraugli-gpu = { version = "0.0.1", path = "crates/butteraugli-gpu", default-features = false }
-cvvdp = { version = "0.1.0", path = "crates/cvvdp", default-features = false }
+cvvdp = { version = "0.1.1", path = "crates/cvvdp", default-features = false }
 cvvdp-gpu = { version = "0.0.1", path = "crates/cvvdp-gpu", default-features = false }
 dssim-gpu = { version = "0.0.1", path = "crates/dssim-gpu", default-features = false }
 fsim = { version = "0.1.0", path = "crates/fsim", default-features = false }

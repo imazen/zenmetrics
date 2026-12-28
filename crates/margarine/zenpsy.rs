@@ -66,12 +66,14 @@ fn controls(o: EvalOpts<'_>) -> MetricResult<()> {
         return fail(MetricError::new(ErrorKind::InvalidConfig).with_metric(FAMILY));
     }
     helpers::validate_map_request(o, ["diffmap"]).map_err(|e| helpers::context(e, FAMILY))?;
-    // Every library fork evaluation runs on this calling thread. Optional Rayon
-    // feature combinations must not silently violate a one-worker request.
-    if cfg!(feature = "rayon") && o.max_threads().is_some() {
-        return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY));
-    }
     Ok(())
+}
+
+fn force_serial(o: EvalOpts<'_>) -> bool {
+    // Margarine uses Rayon's global pool and cannot cap it to an arbitrary
+    // n > 1 without spawning more than n workers; running serially for any
+    // explicit ceiling obeys `threads <= n` without initializing Rayon.
+    o.max_threads().is_some()
 }
 fn maps(o: EvalOpts<'_>) -> NativeMaps {
     if o.map_request().wants_key("diffmap") {
@@ -598,39 +600,41 @@ const fn wall_ms(px: u64, ns_per_px: u32) -> u64 {
 }
 
 #[inline]
-fn pool_threads(query: &ResourceQuery<'_>) -> MetricResult<usize> {
+fn pool_threads(query: &ResourceQuery<'_>) -> MetricResult<(usize, bool)> {
     #[cfg(feature = "rayon")]
     {
         if query.max_threads().is_some() {
-            return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY));
+            return Ok((1, false));
         }
-        if rayon::current_thread_index().is_some() {
-            return Ok(rayon::current_num_threads());
-        }
-        let configured = std::env::var("RAYON_NUM_THREADS")
-            .ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .or_else(|| {
-                std::env::var("RAYON_RS_NUM_CPUS")
-                    .ok()
-                    .and_then(|value| value.parse().ok())
-            });
-        Ok(configured
-            .filter(|&threads| threads != 0)
-            .unwrap_or_else(|| {
-                std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get)
-            })
-            .min(rayon::max_num_threads()))
+        let pool = if rayon::current_thread_index().is_some() {
+            rayon::current_num_threads()
+        } else {
+            let configured = std::env::var("RAYON_NUM_THREADS")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+                .or_else(|| {
+                    std::env::var("RAYON_RS_NUM_CPUS")
+                        .ok()
+                        .and_then(|value| value.parse().ok())
+                });
+            configured
+                .filter(|&threads| threads != 0)
+                .unwrap_or_else(|| {
+                    std::thread::available_parallelism().map_or(1, core::num::NonZeroUsize::get)
+                })
+                .min(rayon::max_num_threads())
+        };
+        Ok((pool, true))
     }
     #[cfg(not(feature = "rayon"))]
     {
         let _ = query;
-        Ok(1)
+        Ok((1, false))
     }
 }
 
 #[inline]
-const fn rayon_context_init(threads: usize) -> MemoryFootprint {
+const fn rayon_context_init(threads: usize, use_rayon: bool) -> MemoryFootprint {
     // Serial cold runs on Linux used up to 759 KiB of resident code and
     // allocator pages beyond the heap plan.
     let runtime = if cfg!(target_family = "wasm") {
@@ -638,7 +642,7 @@ const fn rayon_context_init(threads: usize) -> MemoryFootprint {
     } else {
         2 * 1024 * 1024
     };
-    if cfg!(feature = "rayon") {
+    if use_rayon {
         let threads = threads as u64;
         // In tiny repeated cold calls, resident Rayon stacks and allocator
         // pages could exceed the process allowance even at 40 workers.
@@ -693,12 +697,12 @@ fn plan_margarine(
     }
 
     let want_map = check_map_request(query.map_request())?;
-    let threads = pool_threads(query)?;
-    let est_par = threads > 1;
-    let bnd_par = cfg!(feature = "rayon");
+    let (threads, use_rayon) = pool_threads(query)?;
+    let est_par = use_rayon && threads > 1;
+    let bnd_par = use_rayon;
     let max_scaling = if bnd_par { 2 } else { 1 };
     let lanes = query.concurrency().get().min(u32::MAX as usize) as u32;
-    let ctx = rayon_context_init(threads);
+    let ctx = rayon_context_init(threads, use_rayon);
     let (prep_ns, eval_ns) = if config.single_resolution {
         (27, 52)
     } else {
@@ -888,6 +892,9 @@ impl Metric for MargarineMetric {
     fn min_size(&self) -> Option<(u32, u32)> {
         Some((8, 8))
     }
+    fn preferred_input_format(&self) -> InputFormatPreference {
+        InputFormatPreference::LinearRgbF32Planar
+    }
     fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
         plan_margarine(self.config, OperationKind::Evaluate, query, None, None)
     }
@@ -938,14 +945,16 @@ impl PrepareReference for MargarineMetric {
         )
     }
     fn warm_reference(&self, a: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Prepared> {
-        with_input(a, o, |input| {
-            let reference =
-                MargarineRef::new_with_pulse(input, self.config, o.pulse()).map_err(pulse_error)?;
-            o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
-            Ok(PreparedMargarine {
-                reference,
-                config: self.config,
-                scratch: MargarineScratch::default(),
+        crate::bounded_diff::with_serial_cap(force_serial(o), || {
+            with_input(a, o, |input| {
+                let reference = MargarineRef::new_with_pulse(input, self.config, o.pulse())
+                    .map_err(pulse_error)?;
+                o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
+                Ok(PreparedMargarine {
+                    reference,
+                    config: self.config,
+                    scratch: MargarineScratch::default(),
+                })
             })
         })
     }
@@ -975,30 +984,40 @@ impl WarmReference for PreparedMargarine {
         )
     }
     fn evaluate(&mut self, b: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
+        eval_margarine_rect(&self.reference, None, b, o, &mut self.scratch)
+    }
+    fn evaluate_shared(&self, b: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
+        let mut scratch = MargarineScratch::default();
+        eval_margarine_rect(&self.reference, None, b, o, &mut scratch)
+    }
+}
+fn eval_margarine_rect(
+    reference: &MargarineRef,
+    region: Option<Rect>,
+    b: &FrameView<'_>,
+    o: EvalOpts<'_>,
+    scratch: &mut MargarineScratch,
+) -> MetricResult<helpers::Assessment> {
+    crate::bounded_diff::with_serial_cap(force_serial(o), || {
         with_input(b, o, |input| {
-            let (w, h) = self.reference.size();
+            let r = region.unwrap_or_else(|| {
+                let (w, h) = reference.size();
+                Rect {
+                    x: 0,
+                    y: 0,
+                    width: w,
+                    height: h,
+                }
+            });
             let req_maps = maps(o);
             let skip_scores = o.skip_scores() && req_maps == NativeMaps::Diffmap;
-            let result = self
-                .reference
-                .compare_with_pulse_mode(
-                    Rect {
-                        x: 0,
-                        y: 0,
-                        width: w,
-                        height: h,
-                    },
-                    input,
-                    &mut self.scratch,
-                    req_maps,
-                    skip_scores,
-                    o.pulse(),
-                )
+            let result = reference
+                .compare_with_pulse_mode(r, input, scratch, req_maps, skip_scores, o.pulse())
                 .map_err(pulse_error)?;
             o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
             assessment(result, skip_scores)
         })
-    }
+    })
 }
 fn rect(p: PixelRect) -> Rect {
     Rect {
@@ -1010,6 +1029,15 @@ fn rect(p: PixelRect) -> Rect {
 }
 impl PrepareRegion for PreparedMargarine {
     type Region<'a> = MargarineRegion<'a>;
+    fn region_alignment_pixels(&self) -> Option<u32> {
+        // When `has_half()` is true, `validate_region` requires even `(x, y)`
+        // origins while permitting arbitrary interior dimensions `>= 8` (e.g.
+        // `PixelRect::new(2, 4, 17, 19)`). Declaring `Some(2)` would cause
+        // checked `prepare_region` to reject odd interior widths/heights, so
+        // leave alignment unspecified and let `validate_region` enforce exact
+        // origin parity with `ErrorKind::InvalidInput`.
+        None
+    }
     fn region_memory(&self, _w: u32, _h: u32) -> Option<ReferenceMemory> {
         Some(ReferenceMemory::new(
             core::mem::size_of::<MargarineRegion<'_>>() as u64,
@@ -1078,23 +1106,11 @@ impl WarmReference for MargarineRegion<'_> {
         )
     }
     fn evaluate(&mut self, b: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
-        with_input(b, o, |input| {
-            let req_maps = maps(o);
-            let skip_scores = o.skip_scores() && req_maps == NativeMaps::Diffmap;
-            let result = self
-                .parent
-                .compare_with_pulse_mode(
-                    self.rect,
-                    input,
-                    &mut self.scratch,
-                    req_maps,
-                    skip_scores,
-                    o.pulse(),
-                )
-                .map_err(pulse_error)?;
-            o.checkpoint().map_err(|e| helpers::context(e, FAMILY))?;
-            assessment(result, skip_scores)
-        })
+        eval_margarine_rect(self.parent, Some(self.rect), b, o, &mut self.scratch)
+    }
+    fn evaluate_shared(&self, b: &FrameView<'_>, o: EvalOpts<'_>) -> MetricResult<Self::Output> {
+        let mut scratch = MargarineScratch::default();
+        eval_margarine_rect(self.parent, Some(self.rect), b, o, &mut scratch)
     }
 }
 

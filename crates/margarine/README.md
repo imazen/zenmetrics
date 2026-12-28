@@ -1,6 +1,6 @@
 # margarine
 
-Fast, `#![forbid(unsafe_code)]`, row-streamed Butteraugli-lineage perceptual image distance metric (`simd-row-malta`, 128-row / 512-column strip geometry) with native JXL-RDO planar/XYB ingress and `zenpsy-api 0.1` support. Lower scores mean less distortion (`0.0` = identical).
+Pure safe-Rust (`#![forbid(unsafe_code)]`), row-streamed Butteraugli-lineage perceptual image distance metric (`simd-row-malta`, 128-row / 512-column strip geometry) with native JXL-RDO planar/XYB ingress and `zenpsy-api 0.1.3` support. Lower scores mean less distortion (`0.0` = identical).
 
 Margarine is designed for encoder rate-distortion optimization and large-image scoring where full-frame Butteraugli's memory footprint is prohibitive (~4× scoring throughput and ~¼ peak RAM on large frames compared to full-frame Butteraugli).
 
@@ -58,7 +58,7 @@ assert!(sub_eval.norms.max >= 0.0);
 - **Direct JXL-XYB (`JxlInput::jxl_xyb`) ingress:** Exact composition `I_B * (255 / I_J) * M_B * inv(M_J)` directly into raw Butteraugli absorbances (`<= 1.03e-5` scalar error vs canonical fixtures across 18 SDR/HDR configs), plus opt-in `XybMode::ExperimentalLocal` (skips adaptation blur; clearly separated and rejected if mixed with exact mode).
 - **Zero-copy parent-cache `PrepareRegion`:** `MargarineRef` caches 10 frequency planes + 2 reference mask planes per scale behind `Arc`; regions borrow parent planes with zero reference recomputation or cropped-pixel allocation.
 - **Score-only streaming reductions:** Evaluates all 5 norms (`max`, `p1`, `p2`, `p3`, `p6`) in row strips without allocating a full-resolution diffmap unless `MapRequest::Diffmap` is requested.
-- **`zenpsy-api 0.1` + `zenpixels 0.6` (`zenpsy` feature):** Exposes `margarine::zenpsy::{MargarineMetric, PreparedMargarine, MargarineRegion}` implementing `Metric`, `PrepareReference`, `WarmReference`, and `PrepareRegion` with `"diffmap"` spatial map support, orientation refusal, and `how-far` cancellation.
+- **`zenpsy-api 0.1.3` + `zenpixels 0.6` (`zenpsy` feature):** Exposes `margarine::zenpsy::{MargarineMetric, PreparedMargarine, MargarineRegion}` implementing `Metric` (`preferred_input_format() == LinearRgbF32Planar`), `PrepareReference`, `WarmReference` (including `evaluate_shared`), and `PrepareRegion` with `"diffmap"` spatial map support (including map-only `skip_scores`), single-thread `max_threads(Some(1))` execution, closed-form resource planning, orientation refusal, and `how-far` cancellation.
 
 ## Feature Flags
 
@@ -66,13 +66,13 @@ assert!(sub_eval.norms.max >= 0.0);
 |---|:-:|---|
 | `jxl-rdo` | yes | Native planar linear-sRGB / JXL-XYB library API, `MargarineRef`, regions, and `how-far` cancellation |
 | `rayon` | yes | Multi-threaded strip/tile parallelism |
-| `zenpsy` | no | `zenpsy-api 0.1` + `zenpixels 0.6` adapter (`MargarineMetric`, `PreparedMargarine`, `MargarineRegion`) |
+| `zenpsy` | no | `zenpsy-api 0.1.3` + `zenpixels 0.6` adapter (`MargarineMetric`, `PreparedMargarine`, `MargarineRegion`) |
 | `avx512` | no | Compatibility feature (runtime AVX-512 dispatch is always enabled via `archmage` / `magetypes`) |
 | `cli` | no | Standalone `margarine` PNG/JPEG/BMP CLI binary (pulls optional `image` via `image-io`) |
 
 ## Production Supply Chain
 
-Default library builds (`jxl-rdo` + `rayon`) use pure-Rust crates with `#![forbid(unsafe_code)]`, zero third-party image-codec dependencies, and zero external `butteraugli` crate dependency:
+`margarine` itself is Pure safe-Rust (`#![forbid(unsafe_code)]`); default library builds (`jxl-rdo` + `rayon`) carry zero third-party image-codec dependencies and zero external `butteraugli` crate dependency:
 
 - `archmage`, `magetypes` (safe SIMD dispatch)
 - `imgref`, `rgb` (strided pixel views and RGB sample types)

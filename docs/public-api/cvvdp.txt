@@ -588,4 +588,4 @@ params::Primaries: Clone, Copy, Debug, Default, PartialEq
 ## auto traits
 
 32 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
-Cvvdp: !Freeze !RefUnwindSafe !Sync
+Cvvdp: !Freeze

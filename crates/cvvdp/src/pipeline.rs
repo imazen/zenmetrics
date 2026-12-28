@@ -189,7 +189,7 @@ pub struct Cvvdp {
     /// end-to-end (strip accumulator associativity + per-strip
     /// iteration + counter visibility). The per-strip pyramid kernels
     /// are gated on a future chunk — same status as the GPU.
-    strip_h_body: core::cell::Cell<Option<u32>>,
+    strip_h_body: core::sync::atomic::AtomicU32,
     /// Counts the number of strip iterations dispatched in the most
     /// recent strip-mode `score*` call. Visible via
     /// [`Self::strip_dispatch_counter`]. Tests assert N >= 2 strip
@@ -211,7 +211,24 @@ pub struct Cvvdp {
     geometry: DisplayGeometry,
 }
 
+#[inline]
+fn load_strip_h_body(cell: &core::sync::atomic::AtomicU32) -> Option<u32> {
+    let v = cell.load(core::sync::atomic::Ordering::Relaxed);
+    (v != 0).then_some(v)
+}
+
 impl Cvvdp {
+    #[inline]
+    fn strip_h_body_get(&self) -> Option<u32> {
+        load_strip_h_body(&self.strip_h_body)
+    }
+
+    #[inline]
+    fn strip_h_body_set(&self, v: Option<u32>) {
+        self.strip_h_body
+            .store(v.unwrap_or(0), core::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Display geometry `ppd` was derived from.
     #[inline]
     pub fn geometry(&self) -> DisplayGeometry {
@@ -252,7 +269,7 @@ impl Cvvdp {
             freqs,
             scratch: Scratch::new(w, h, n_levels),
             warm_active: false,
-            strip_h_body: core::cell::Cell::new(None),
+            strip_h_body: core::sync::atomic::AtomicU32::new(0),
             strip_dispatch_counter: core::sync::atomic::AtomicU32::new(0),
             strip_scratch_h_body: None,
             geometry,
@@ -360,7 +377,7 @@ impl Cvvdp {
             freqs,
             scratch: Scratch::new_strip(w, h, n_levels, h_body),
             warm_active: false,
-            strip_h_body: core::cell::Cell::new(None),
+            strip_h_body: core::sync::atomic::AtomicU32::new(0),
             strip_dispatch_counter: core::sync::atomic::AtomicU32::new(0),
             strip_scratch_h_body: Some(h_body),
             geometry,
@@ -721,6 +738,82 @@ impl Cvvdp {
         let (_, _, _, a, rg, vy) = scratch_dkl_planes(&mut self.scratch);
         strided_planes_to_dkl_planar_with(planes, dkl, a, rg, vy);
         self.score_internal_with_warm(want_map)
+    }
+
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn score_warm_linear_reference_strided_with_dkl_pair(
+        &mut self,
+        planes: crate::incremental::StridedPlanes<'_>,
+        dkl: crate::incremental::DklInput,
+        want_map: bool,
+    ) -> Result<(f32, f32)> {
+        let _jod = self.score_warm_linear_reference_strided_with_dkl(planes, dkl, want_map)?;
+        Ok(crate::kernels::pool::do_pooling_still_3ch_with_distortion(
+            &self.scratch.q_per_ch,
+        ))
+    }
+
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn score_warm_shared_strided_with_dkl_pair(
+        &self,
+        planes: crate::incremental::StridedPlanes<'_>,
+        dkl: crate::incremental::DklInput,
+        want_map: bool,
+        mut checkpoint: impl FnMut() -> zenpsy_api::MetricResult<()>,
+    ) -> zenpsy_api::MetricResult<(f32, f32, Option<Vec<f32>>)> {
+        if !self.warm_active {
+            return Err(zenpsy_api::whereat::at(
+                zenpsy_api::MetricError::new(zenpsy_api::ErrorKind::Internal).with_metric("cvvdp"),
+            ));
+        }
+        let (w, h) = (self.width, self.height);
+        if (planes.width(), planes.height()) != (w, h) {
+            return Err(zenpsy_api::whereat::at(
+                zenpsy_api::MetricError::new(zenpsy_api::ErrorKind::DimensionMismatch)
+                    .with_metric("cvvdp"),
+            ));
+        }
+        checkpoint()?;
+        let n_levels = self.freqs.len();
+        let mut tmp = Self {
+            width: w,
+            height: h,
+            params: self.params,
+            ppd: self.ppd,
+            freqs: self.freqs.clone(),
+            scratch: Scratch::new_warm_candidate(w, h, n_levels),
+            warm_active: false,
+            strip_h_body: core::sync::atomic::AtomicU32::new(0),
+            strip_dispatch_counter: core::sync::atomic::AtomicU32::new(0),
+            strip_scratch_h_body: None,
+            geometry: self.geometry,
+        };
+        let (_, _, _, a, rg, vy) = scratch_dkl_planes(&mut tmp.scratch);
+        strided_planes_to_dkl_planar_with(planes, dkl, a, rg, vy);
+        checkpoint()?;
+        build_one_side_dist_into(&mut tmp.scratch, w, h, n_levels);
+        checkpoint()?;
+        let dist_weber = core::mem::replace(
+            &mut tmp.scratch.weber_dist,
+            [
+                WeberPyramid::empty(),
+                WeberPyramid::empty(),
+                WeberPyramid::empty(),
+            ],
+        );
+        let _jod = tmp.fold_bands(
+            &self.scratch.weber_ref,
+            &dist_weber,
+            n_levels,
+            w,
+            h,
+            want_map,
+        );
+        checkpoint()?;
+        let (jod, distortion) =
+            crate::kernels::pool::do_pooling_still_3ch_with_distortion(&tmp.scratch.q_per_ch);
+        let map = want_map.then_some(tmp.scratch.diffmap_out);
+        Ok((jod, distortion, map))
     }
 
     #[cfg(feature = "zenpsy")]
@@ -1683,7 +1776,7 @@ impl Cvvdp {
             // deep levels each "strip" is (h_body >> k).max(1) which is
             // often 1 row. The pool is associative so the result is
             // bit-identical to the single-pass `lp_norm_mean`.
-            let h_body_now = self.strip_h_body.get();
+            let h_body_now = load_strip_h_body(&self.strip_h_body);
             let q_band = pool_band_3ch(
                 &ws.d_a[..n_px],
                 &ws.d_rg[..n_px],
@@ -1757,7 +1850,7 @@ impl Cvvdp {
         {
             // A 1-thread pool gets the sequential path — the par bridge
             // and per-band workspaces buy nothing single-threaded.
-            if rayon::current_num_threads() > 1 {
+            if crate::par::is_parallel() {
                 self.fold_bands_parallel(ref_weber, dist_weber, n_levels, w, h, want_diffmap)
             } else {
                 self.fold_bands_sequential(ref_weber, dist_weber, n_levels, w, h, want_diffmap)
@@ -1786,7 +1879,7 @@ impl Cvvdp {
         let channels = [CsfChannel::A, CsfChannel::Rg, CsfChannel::Vy];
         // Phase 9.Z.B: strip pool config (None outside strip mode →
         // single-pass lp_norm_mean; Some(h_body) → row-strip walk).
-        let strip_h_body = self.strip_h_body.get();
+        let strip_h_body = self.strip_h_body_get();
 
         // Phase 9.Z.F chunk 4 wiring: shallow levels (k < k_split)
         // dispatch through the strip-major helper using
@@ -2042,7 +2135,7 @@ impl Cvvdp {
         use rayon::prelude::*;
 
         let ppd_freqs: &[f32] = &self.freqs;
-        let strip_h_body = self.strip_h_body.get();
+        let strip_h_body = self.strip_h_body_get();
         let strip_counter = &self.strip_dispatch_counter;
 
         let k_split = if let Some(h_body) = strip_h_body {
@@ -2376,7 +2469,7 @@ impl Cvvdp {
         // persistent weber slot footprint drops from ~96 B/px to a few
         // B/px (deep levels only).
         self.ensure_strip_scratch(strip_h_body);
-        self.strip_h_body.set(Some(strip_h_body));
+        self.strip_h_body_set(Some(strip_h_body));
         self.warm_active = false;
         let display = self.params.display;
         let (ra, rrg, rvy, da, drg, dvy) = scratch_dkl_planes(&mut self.scratch);
@@ -2385,7 +2478,7 @@ impl Cvvdp {
         let result = self
             .score_internal_strip(false, strip_h_body)
             .map(|(j, _)| j);
-        self.strip_h_body.set(None);
+        self.strip_h_body_set(None);
         result
     }
 
@@ -2427,20 +2520,20 @@ impl Cvvdp {
             self.scratch.dist_vy.resize(self.width * self.height, 0.0);
             let (_, _, _, da, drg, dvy) = scratch_dkl_planes(&mut self.scratch);
             srgb_to_dkl_planar(dist_srgb, self.width, self.height, display, da, drg, dvy);
-            self.strip_h_body.set(Some(strip_h_body));
+            self.strip_h_body_set(Some(strip_h_body));
             let result = self
                 .score_internal_strip_with_warm(false, strip_h_body)
                 .map(|(j, _)| j);
-            self.strip_h_body.set(None);
+            self.strip_h_body_set(None);
             return result;
         }
 
         // Fallback to legacy path (warm_active set via the legacy code
         // path before strip-mode reconfig — or strip_scratch_h_body
         // doesn't match). Stays on the pool-walker-only strip approach.
-        self.strip_h_body.set(Some(strip_h_body));
+        self.strip_h_body_set(Some(strip_h_body));
         let result = self.score_with_warm_ref(dist_srgb);
-        self.strip_h_body.set(None);
+        self.strip_h_body_set(None);
         result
     }
 
@@ -3130,7 +3223,7 @@ fn build_one_side_recycle(
         );
     };
     #[cfg(feature = "parallel")]
-    if rayon::current_num_threads() > 1 {
+    if crate::par::is_parallel() {
         rayon::join(build_l, || rayon::join(build_i1, build_i2));
     } else {
         build_l();
@@ -3188,7 +3281,7 @@ fn finish_weber_from_shared_l(
         weber_bands_from_gauss_lexp(&c2.gauss_img, gl, le, &mut c2.scratch, &mut o2r[0], false);
     };
     #[cfg(feature = "parallel")]
-    if rayon::current_num_threads() > 1 {
+    if crate::par::is_parallel() {
         rayon::join(w0, || rayon::join(w1, w2));
         return;
     }
@@ -3219,7 +3312,7 @@ fn build_both_sides_into(scratch: &mut Scratch, w: usize, h: usize, n_levels: us
 
     #[cfg(feature = "parallel")]
     {
-        if rayon::current_num_threads() > 1 {
+        if crate::par::is_parallel() {
             rayon::join(
                 || {
                     build_one_side_recycle(
@@ -3373,7 +3466,7 @@ fn build_one_side_warm_ref_into(
     let mut build_i2 =
         || build_gauss_pyramid_into(plane_vy, w, h, n_levels, &mut c2.scratch, &mut c2.gauss_img);
     #[cfg(feature = "parallel")]
-    if rayon::current_num_threads() > 1 {
+    if crate::par::is_parallel() {
         rayon::join(build_l, || rayon::join(build_i1, build_i2));
     } else {
         build_l();

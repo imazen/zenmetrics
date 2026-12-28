@@ -12,7 +12,7 @@
 #   pub modules                                 1
 #   pub types (struct/enum/trait/alias)         3
 #   struct fields                               1
-#   trait roster entries (type × trait)         6
+#   trait roster entries (type × trait)         7
 #   auto-trait-complete types                   1
 #   auto-trait exceptions                       2
 #
@@ -30,7 +30,7 @@ pub struct zenpsy::PreparedMargarine
 
 ## trait impls (3 types)
 
-zenpsy::MargarineMetric: Default, zenpsy_api::metric::Metric, zenpsy_api::metric::PrepareReference
+zenpsy::MargarineMetric: Clone, Default, zenpsy_api::metric::Metric, zenpsy_api::metric::PrepareReference
 zenpsy::MargarineRegion<'_>: zenpsy_api::metric::WarmReference
 zenpsy::PreparedMargarine: zenpsy_api::metric::PrepareRegion, zenpsy_api::metric::WarmReference
 
