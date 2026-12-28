@@ -1,6 +1,6 @@
 # cvvdp
 
-Pure-Rust, `#![forbid(unsafe_code)]` CPU implementation of [ColorVideoVDP](https://github.com/gfxdisp/ColorVideoVDP) (`pycvvdp` v0.5.7 parity within `<= 1e-3` JOD) for still-image and streaming video perceptual quality assessment, with multi-architecture SIMD via `archmage`, `magetypes`, and `magemath`. Supports `no_std + alloc` (including `wasm32`) when built with `--no-default-features --features alloc`.
+Pure safe-Rust (`#![forbid(unsafe_code)]`) CPU implementation of [ColorVideoVDP](https://github.com/gfxdisp/ColorVideoVDP) (`pycvvdp` v0.5.7 parity within `<= 1e-3` JOD) for still-image and streaming video perceptual quality assessment, with multi-architecture SIMD via `archmage`, `magetypes`, and `magemath`. Supports `no_std + alloc` (including `wasm32`) when built with `--no-default-features --features alloc`.
 
 ## Quick Start
 
@@ -38,12 +38,12 @@ assert_eq!(diffmap.len(), (w * h) as usize);
 # Ok::<(), cvvdp::Error>(())
 ```
 
-## `zenpsy-api 0.1` Integration (Incremental RDO & Spatial Maps)
+## `zenpsy-api 0.1.3` Integration (Incremental RDO & Spatial Maps)
 
-Enable the `zenpsy` feature to use `cvvdp` through the shared `zenpsy-api` contract on `zenpixels 0.6` frames:
+Enable the `zenpsy` feature to use `cvvdp` through the shared `zenpsy-api 0.1.3` contract on `zenpixels 0.6` frames (preferred input format `LinearRgbF32Planar`; SDR sRGB/Display P3, RGB16, and native HDR PQ/HLG/linear are accepted directly):
 
-- **`cvvdp::zenpsy::Cvvdp`**: Prepared full-frame JOD scoring plus single-pass checkpointed incremental `PatchSession` evaluation with bit-exact rollback and zero steady-state allocations on probe/rollback/commit.
-- **`cvvdp::zenpsy::CvvdpSpatial`**: Cached-reference JOD scoring plus opt-in native `"diffmap"` (`D_px`) per-pixel distortion maps on strided planar or packed frames.
+- **`cvvdp::zenpsy::Cvvdp`**: Prepared full-frame JOD + `cvvdp.distortion` (`LinearEnergy`) scoring (`evaluate_shared` for concurrent read-only scoring), plus single-pass checkpointed incremental `PatchSession` and `StagedPatchSession` evaluation with bit-exact rollback and zero steady-state allocations on probe/stage/rollback/commit.
+- **`cvvdp::zenpsy::CvvdpSpatial`**: Cached-reference JOD + `cvvdp.distortion` (`LinearEnergy`) scoring (`evaluate_shared`, single-thread `max_threads(Some(1))` support) plus opt-in native `"diffmap"` (`D_px`) per-pixel distortion maps (including map-only `skip_scores`) and closed-form pre-allocation resource planning.
 
 ## Display Models, Strip Mode & Streaming Video
 
@@ -58,13 +58,13 @@ Enable the `zenpsy` feature to use `cvvdp` through the shared `zenpsy-api` contr
 | `std` | yes | Runtime CPU SIMD detection and `std` support (`no_std + alloc` when disabled) |
 | `parallel` | yes | Rayon per-band parallelism (implies `std`) |
 | `avx512` | no | Opt-in 16-lane AVX-512 pyramid, LUT gather, and transcendental dispatch |
-| `zenpsy` | no | `zenpsy-api 0.1` `Cvvdp` (`PatchSession`) and `CvvdpSpatial` (`diffmap`) adapters |
+| `zenpsy` | no | `zenpsy-api 0.1.3` `Cvvdp` (`PatchSession` / `StagedPatchSession`) and `CvvdpSpatial` (`diffmap`) adapters |
 | `pixels` | no | Additional `zenpixels-convert` pixel-format conversions |
 | `alloc` | no | Explicit `no_std + alloc` marker for WebAssembly / embedded builds |
 
 ## Production Supply Chain
 
-All non-dev dependencies are pure Rust with `#![forbid(unsafe_code)]` in `cvvdp`:
+`cvvdp` itself is Pure safe-Rust (`#![forbid(unsafe_code)]`), with a small dependency tree:
 
 - `archmage`, `magetypes`, `magemath` (safe SIMD dispatch & transcendentals)
 - `zenpixels` (pixel format & strided view interchange)

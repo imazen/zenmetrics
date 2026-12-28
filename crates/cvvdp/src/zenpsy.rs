@@ -22,11 +22,11 @@ use zenpsy_api::zenpixels::{
 };
 use zenpsy_api::{
     Direction, ErrorKind, EvalOpts, Evaluation, EvaluationRef, FrameLayoutSpec, FrameSpec,
-    FrameView, MapGrid, MapNormalization, MapRequest, MapView, MemoryAmount, MemoryFootprint,
-    Metric, MetricError, MetricId, MetricResult, OperationKind, OutputDelivery, PatchDecision,
-    PatchSession, PreparePatchSession, PrepareReference, ReferenceMemory, ResourcePlan,
-    ResourceQuery, ResultMetricExt, Score, ScoreScale, ScoreSpec, SpatialPooling, StorageKind,
-    WarmReference, fail,
+    FrameView, InputFormatPreference, MapGrid, MapNormalization, MapRequest, MapView, MemoryAmount,
+    MemoryFootprint, Metric, MetricError, MetricId, MetricResult, OperationKind, OutputDelivery,
+    PatchDecision, PatchSession, PreparePatchSession, PrepareReference, ReferenceMemory,
+    ResourcePlan, ResourceQuery, ResultMetricExt, Score, ScoreScale, ScoreSpec, SpatialPooling,
+    StageDecision, StagedPatchSession, StorageKind, WarmReference, fail,
 };
 
 const FAMILY: &str = "cvvdp";
@@ -48,12 +48,6 @@ static SCORE_SPECS: [ScoreSpec; 2] = [
 /// Native per-pixel ColorVideoVDP distortion map key.
 pub const MAP_KEY: &str = "diffmap";
 
-static SPATIAL_SCORES: [ScoreSpec; 1] =
-    [
-        ScoreSpec::new_with_unit(SCORE_KEY, Direction::Higher, "JOD")
-            .with_perfect(10.0)
-            .with_scale(ScoreScale::Psychophysical),
-    ];
 static SPATIAL_MAPS: [ScoreSpec; 1] = [ScoreSpec::new_with_unit(MAP_KEY, Direction::Lower, "D_px")
     .with_perfect(0.0)
     .with_scale(ScoreScale::LinearEnergy)
@@ -147,16 +141,19 @@ impl Evaluation for ScalarEval {
 
 /// Zero-allocation stack evaluation for spatial lending (`PreparedCvvdpSpatial::with_evaluation`).
 struct SpatialBorrowedEval<'a> {
-    jod: Option<f64>,
+    scores: Option<(f64, f64)>,
     map: &'a [f32],
     size: (u32, u32),
 }
 
 impl Evaluation for SpatialBorrowedEval<'_> {
     fn scores(&self) -> impl Iterator<Item = Score<'_>> {
-        self.jod
-            .into_iter()
-            .map(|jod| Score::new(&SPATIAL_SCORES[0], jod))
+        self.scores.into_iter().flat_map(|(jod, distortion)| {
+            [
+                Score::new(&SCORE_SPECS[0], jod),
+                Score::new(&SCORE_SPECS[1], distortion),
+            ]
+        })
     }
 
     fn maps(&self) -> impl Iterator<Item = MapView<'_>> {
@@ -1011,7 +1008,11 @@ impl CvvdpSpatial {
     }
 }
 
-/// Owned canonical CPU reference cache for [`CvvdpSpatial`].
+/// Owned canonical CPU reference cache for [`CvvdpSpatial`] (`Send + Sync`).
+///
+/// [`WarmReference::evaluate_shared`] scores candidates concurrently across
+/// threads against the immutable cached reference without internal locking
+/// (allocating per-call candidate scratch).
 pub struct PreparedCvvdpSpatial {
     scorer: NativeCvvdp,
     size: (u32, u32),
@@ -1090,7 +1091,7 @@ const fn spatial_output_bytes(px: u64, want_map: bool) -> u64 {
     } else {
         0
     };
-    map.saturating_add(owned_assessment_score_bytes(SPATIAL_SCORES.len()))
+    map.saturating_add(owned_assessment_score_bytes(SCORE_SPECS.len()))
 }
 
 #[inline]
@@ -1136,8 +1137,8 @@ fn spatial_pool_threads() -> usize {
 }
 
 #[inline]
-const fn spatial_context_init(threads: usize) -> MemoryFootprint {
-    if cfg!(feature = "parallel") {
+const fn spatial_context_init(threads: usize, use_parallel: bool) -> MemoryFootprint {
+    if use_parallel {
         let threads = threads as u64;
         MemoryFootprint::host_only(MemoryAmount::bounded(
             5_000 + 7_150 * threads,
@@ -1180,19 +1181,25 @@ fn plan_spatial(
     };
 
     let want_map = check_map_request(query.map_request(), &[MAP_KEY])?;
-    if cfg!(feature = "parallel") && query.max_threads().is_some() {
-        return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY));
-    }
-    let pool_threads = spatial_pool_threads();
+    // CvvdpSpatial uses Rayon's global pool and cannot cap it to an arbitrary
+    // n > 1 without spawning more than n workers; running serially for any
+    // explicit ceiling obeys `threads <= n` without initializing Rayon.
+    let force_serial = query.max_threads().is_some();
+    let use_parallel = cfg!(feature = "parallel") && !force_serial;
+    let pool_threads = if use_parallel {
+        spatial_pool_threads()
+    } else {
+        1
+    };
     let est_t = pool_threads.min(32);
     // The fixed partition caps simultaneous band work at 32 even in
     // an explicitly configured caller pool.
-    let bnd_t = if cfg!(feature = "parallel") { 32 } else { 1 };
+    let bnd_t = if use_parallel { 32 } else { 1 };
     let lanes = query.concurrency().get().min(u32::MAX as usize) as u32;
-    let ctx = spatial_context_init(pool_threads);
+    let ctx = spatial_context_init(pool_threads, use_parallel);
     let owned = matches!(query.delivery(), OutputDelivery::Owned);
     let temp_scores = if owned || op == OperationKind::Evaluate {
-        (SPATIAL_SCORES.len() * size_of::<f64>()) as u64
+        (SCORE_SPECS.len() * size_of::<f64>()) as u64
     } else {
         0
     };
@@ -1244,6 +1251,18 @@ fn plan_spatial(
                 est_t,
                 bnd_t,
             );
+            // `evaluate_shared(&self)` (and `evaluate(&mut self)` after
+            // `release_scratch`) allocate fresh candidate-side buffers rather
+            // than reusing the retained candidate slots. Include them in the
+            // upper bound unconditionally and in the estimate whenever
+            // `concurrency > 1` (concurrent lanes must use `evaluate_shared`).
+            let shared_cand = crate::scratch::plan::spatial_shared_candidate_bytes(w, h, n_levels);
+            let se = if query.concurrency().get() > 1 {
+                se.saturating_add(shared_cand)
+            } else {
+                se
+            };
+            let sb = sb.saturating_add(shared_cand);
             let out_bytes = if owned {
                 spatial_output_bytes(px, want_map)
             } else {
@@ -1497,9 +1516,20 @@ fn plan_incremental(
                 ),
                 score_scratch,
             );
+            let staged_extra = crate::incremental::plan::staged_checkpoint_bytes(
+                fw as usize,
+                fh as usize,
+                n_levels,
+                to_rect(region),
+            );
+            let scratch = if staged_extra == 0 {
+                MemoryAmount::Exact(probe)
+            } else {
+                MemoryAmount::bounded(probe, probe.saturating_add(staged_extra))
+            };
             let halo_px = u64::from(PATCH_HALO_PX).saturating_mul(u64::from(PATCH_HALO_PX));
             Ok(ResourcePlan::modeled(op)
-                .with_eval_scratch(MemoryFootprint::host_only(MemoryAmount::Exact(probe)))
+                .with_eval_scratch(MemoryFootprint::host_only(scratch))
                 .with_output(MemoryFootprint::host_only(MemoryAmount::Exact(out_bytes)))
                 .with_wall_ms(wall_ms(px.saturating_add(halo_px), 17)))
         }
@@ -1513,10 +1543,12 @@ fn spatial_options(opts: EvalOpts<'_>) -> MetricResult<()> {
         return fail(MetricError::new(ErrorKind::InvalidConfig).with_metric(FAMILY));
     }
     helpers::validate_map_request(opts, [MAP_KEY]).map_err(tag_family)?;
-    if cfg!(feature = "parallel") && opts.max_threads().is_some() {
-        return fail(MetricError::new(ErrorKind::UnsupportedRequest).with_metric(FAMILY));
-    }
     Ok(())
+}
+
+#[inline]
+fn spatial_force_serial(opts: EvalOpts<'_>) -> bool {
+    opts.max_threads().is_some()
 }
 
 impl Metric for CvvdpSpatial {
@@ -1530,7 +1562,7 @@ impl Metric for CvvdpSpatial {
     }
 
     fn score_specs(&self) -> &[ScoreSpec] {
-        &SPATIAL_SCORES
+        &SCORE_SPECS
     }
 
     fn map_specs(&self) -> &[ScoreSpec] {
@@ -1539,6 +1571,10 @@ impl Metric for CvvdpSpatial {
 
     fn min_size(&self) -> Option<(u32, u32)> {
         Some((8, 8))
+    }
+
+    fn preferred_input_format(&self) -> InputFormatPreference {
+        InputFormatPreference::LinearRgbF32Planar
     }
 
     fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
@@ -1598,28 +1634,30 @@ impl PrepareReference for CvvdpSpatial {
         let (w, h) = reference.size();
         let display = self.preset.model();
         let mut scratch = [Vec::new(), Vec::new(), Vec::new()];
-        let scorer = with_planes(
-            reference,
-            opts,
-            (8, 8),
-            display,
-            &mut scratch,
-            |planes, dkl| {
-                let params = CvvdpParams {
-                    display,
-                    ..CvvdpParams::default()
-                };
-                let mut scorer = native(NativeCvvdp::with_geometry(
-                    w,
-                    h,
-                    params,
-                    self.preset.geometry(),
-                ))?;
-                scorer.warm_linear_reference_strided_with_dkl(planes, dkl);
-                opts.checkpoint()?;
-                Ok(scorer)
-            },
-        )?;
+        let scorer = crate::par::with_serial(spatial_force_serial(opts), || {
+            with_planes(
+                reference,
+                opts,
+                (8, 8),
+                display,
+                &mut scratch,
+                |planes, dkl| {
+                    let params = CvvdpParams {
+                        display,
+                        ..CvvdpParams::default()
+                    };
+                    let mut scorer = native(NativeCvvdp::with_geometry(
+                        w,
+                        h,
+                        params,
+                        self.preset.geometry(),
+                    ))?;
+                    scorer.warm_linear_reference_strided_with_dkl(planes, dkl);
+                    opts.checkpoint()?;
+                    Ok(scorer)
+                },
+            )
+        })?;
         Ok(PreparedCvvdpSpatial {
             scorer,
             size: (w, h),
@@ -1632,7 +1670,7 @@ impl WarmReference for PreparedCvvdpSpatial {
     type Output = Assessment;
 
     fn score_specs(&self) -> &[ScoreSpec] {
-        &SPATIAL_SCORES
+        &SCORE_SPECS
     }
 
     fn map_specs(&self) -> &[ScoreSpec] {
@@ -1668,16 +1706,21 @@ impl WarmReference for PreparedCvvdpSpatial {
         let skip_scores = opts.skip_scores() && want_map;
         let display = self.scorer.display();
         let scorer = &mut self.scorer;
-        let score = with_planes(
-            candidate,
-            opts,
-            (8, 8),
-            display,
-            &mut self.scratch,
-            |planes, dkl| {
-                native(scorer.score_warm_linear_reference_strided_with_dkl(planes, dkl, want_map))
-            },
-        )?;
+        let (jod, distortion) =
+            crate::par::with_serial(spatial_force_serial(opts), || {
+                with_planes(
+                    candidate,
+                    opts,
+                    (8, 8),
+                    display,
+                    &mut self.scratch,
+                    |planes, dkl| {
+                        native(scorer.score_warm_linear_reference_strided_with_dkl_pair(
+                            planes, dkl, want_map,
+                        ))
+                    },
+                )
+            })?;
         opts.checkpoint()?;
         let mut maps = Vec::with_capacity(usize::from(want_map));
         if want_map {
@@ -1693,7 +1736,62 @@ impl WarmReference for PreparedCvvdpSpatial {
         if skip_scores {
             Assessment::from_maps(maps)
         } else {
-            Assessment::new(&SPATIAL_SCORES, vec![f64::from(score)], maps)
+            Assessment::new(
+                &SCORE_SPECS,
+                vec![f64::from(jod), f64::from(distortion)],
+                maps,
+            )
+        }
+    }
+
+    fn evaluate_shared(
+        &self,
+        candidate: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Assessment> {
+        spatial_options(opts)?;
+        let want_map = opts.map_request().wants_key(MAP_KEY);
+        let skip_scores = opts.skip_scores() && want_map;
+        let display = self.scorer.display();
+        let mut scratch = [Vec::new(), Vec::new(), Vec::new()];
+        let (jod, distortion, diffmap) =
+            crate::par::with_serial(spatial_force_serial(opts), || {
+                with_planes(
+                    candidate,
+                    opts,
+                    (8, 8),
+                    display,
+                    &mut scratch,
+                    |planes, dkl| {
+                        self.scorer.score_warm_shared_strided_with_dkl_pair(
+                            planes,
+                            dkl,
+                            want_map,
+                            || opts.checkpoint(),
+                        )
+                    },
+                )
+            })?;
+        opts.checkpoint()?;
+        let mut maps = Vec::with_capacity(usize::from(want_map));
+        if let Some(map_vec) = diffmap {
+            let (w, h) = candidate.size();
+            maps.push(MapData::new(
+                SPATIAL_MAPS[0].clone(),
+                map_vec,
+                (w as usize, h as usize),
+                w as usize,
+                MapGrid::new(w, h)?,
+            )?);
+        }
+        if skip_scores {
+            Assessment::from_maps(maps)
+        } else {
+            Assessment::new(
+                &SCORE_SPECS,
+                vec![f64::from(jod), f64::from(distortion)],
+                maps,
+            )
         }
     }
 
@@ -1708,16 +1806,21 @@ impl WarmReference for PreparedCvvdpSpatial {
         let skip_scores = opts.skip_scores() && want_map;
         let display = self.scorer.display();
         let scorer = &mut self.scorer;
-        let score = with_planes(
-            candidate,
-            opts,
-            (8, 8),
-            display,
-            &mut self.scratch,
-            |planes, dkl| {
-                native(scorer.score_warm_linear_reference_strided_with_dkl(planes, dkl, want_map))
-            },
-        )?;
+        let (jod, distortion) =
+            crate::par::with_serial(spatial_force_serial(opts), || {
+                with_planes(
+                    candidate,
+                    opts,
+                    (8, 8),
+                    display,
+                    &mut self.scratch,
+                    |planes, dkl| {
+                        native(scorer.score_warm_linear_reference_strided_with_dkl_pair(
+                            planes, dkl, want_map,
+                        ))
+                    },
+                )
+            })?;
         opts.checkpoint()?;
         let map = if want_map {
             self.scorer.last_diffmap()
@@ -1725,7 +1828,7 @@ impl WarmReference for PreparedCvvdpSpatial {
             &[]
         };
         let eval = SpatialBorrowedEval {
-            jod: (!skip_scores).then_some(f64::from(score)),
+            scores: (!skip_scores).then_some((f64::from(jod), f64::from(distortion))),
             map,
             size: candidate.size(),
         };
@@ -1741,13 +1844,14 @@ pub struct PreparedCvvdp {
 }
 
 /// Stateful full-frame incremental ColorVideoVDP patch session borrowing a
-/// [`PreparedCvvdp`]. Overrides [`PatchSession::try_patch`] using in-place
-/// checkpointing so committed patches incur zero recomputation and rejected
-/// patches restore bit-exact state.
+/// [`PreparedCvvdp`]. Overrides [`PatchSession::try_patch`] and implements
+/// [`StagedPatchSession`] using in-place checkpointing so committed patches
+/// incur zero recomputation and rejected patches restore bit-exact state.
 pub struct CvvdpPatchSession<'a> {
     reference: &'a IncrementalRef,
     state: IncrementalState,
     checkpoint: Checkpoint,
+    staged_best: Checkpoint,
     patch_buf: [Vec<f32>; 3],
 }
 
@@ -1766,6 +1870,10 @@ impl Metric for Cvvdp {
 
     fn min_size(&self) -> Option<(u32, u32)> {
         Some((8, 8))
+    }
+
+    fn preferred_input_format(&self) -> InputFormatPreference {
+        InputFormatPreference::LinearRgbF32Planar
     }
 
     fn plan_resources(&self, query: &ResourceQuery<'_>) -> MetricResult<ResourcePlan> {
@@ -1903,6 +2011,32 @@ impl WarmReference for PreparedCvvdp {
         build_assessment(score)
     }
 
+    fn evaluate_shared(
+        &self,
+        candidate: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+    ) -> MetricResult<Self::Output> {
+        opts.checkpoint()?;
+        reject_maps(opts)?;
+        let iref = &self.reference;
+        let display = iref.display();
+        let mut ws = FrameWorkspace::new();
+        let mut scratch = [Vec::new(), Vec::new(), Vec::new()];
+        let score = with_planes(
+            candidate,
+            opts,
+            (8, 8),
+            display,
+            &mut scratch,
+            |planes, dkl| {
+                opts.checkpoint()?;
+                native(ws.compare_strided_with_dkl(iref, planes, dkl))
+            },
+        )?;
+        opts.checkpoint()?;
+        build_assessment(score)
+    }
+
     fn with_evaluation(
         &mut self,
         candidate: &FrameView<'_>,
@@ -1994,8 +2128,54 @@ impl PreparePatchSession for PreparedCvvdp {
             reference: &self.reference,
             state,
             checkpoint: Checkpoint::default(),
+            staged_best: Checkpoint::default(),
             patch_buf,
         })
+    }
+}
+
+fn checked_patch_rect(r: PixelRect, (w, h): (usize, usize)) -> MetricResult<Rect> {
+    let x0 = r.x as usize;
+    let y0 = r.y as usize;
+    let rw = r.width as usize;
+    let rh = r.height as usize;
+    let Some(x1) = x0.checked_add(rw) else {
+        return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+    };
+    let Some(y1) = y0.checked_add(rh) else {
+        return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+    };
+    if rw == 0 || rh == 0 || x1 > w || y1 > h {
+        return fail(MetricError::new(ErrorKind::DimensionMismatch).with_metric(FAMILY));
+    }
+    Ok(Rect::new(x0, y0, x1, y1))
+}
+
+struct RollbackGuard<'a> {
+    state: &'a mut IncrementalState,
+    checkpoint: &'a Checkpoint,
+    armed: bool,
+}
+
+impl<'a> RollbackGuard<'a> {
+    fn new(state: &'a mut IncrementalState, checkpoint: &'a Checkpoint) -> Self {
+        Self {
+            state,
+            checkpoint,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RollbackGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.state.rollback(self.checkpoint);
+        }
     }
 }
 
@@ -2007,7 +2187,8 @@ impl PatchSession for CvvdpPatchSession<'_> {
     }
 
     fn release_scratch(&mut self) {
-        self.checkpoint = Checkpoint::default();
+        self.checkpoint.release();
+        self.staged_best.release();
         for v in &mut self.patch_buf {
             *v = Vec::new();
         }
@@ -2061,7 +2242,9 @@ impl PatchSession for CvvdpPatchSession<'_> {
                 native(IncrementalState::new_strided_with_dkl(iref, planes, dkl))
             },
         )?;
+        opts.checkpoint()?;
         self.state = state;
+        self.staged_best.clear();
         build_assessment(self.state.score())
     }
 
@@ -2073,8 +2256,8 @@ impl PatchSession for CvvdpPatchSession<'_> {
     ) -> MetricResult<Self::Output> {
         opts.checkpoint()?;
         reject_maps(opts)?;
-        let rect = to_rect(region);
         let iref = self.reference;
+        let rect = checked_patch_rect(region, (iref.width(), iref.height()))?;
         let display = iref.display();
         let state = &mut self.state;
         let cp = &mut self.checkpoint;
@@ -2104,8 +2287,8 @@ impl PatchSession for CvvdpPatchSession<'_> {
     ) -> MetricResult<()> {
         opts.checkpoint()?;
         reject_maps(opts)?;
-        let rect = to_rect(region);
         let iref = self.reference;
+        let rect = checked_patch_rect(region, (iref.width(), iref.height()))?;
         let display = iref.display();
         let state = &mut self.state;
         let cp = &mut self.checkpoint;
@@ -2135,8 +2318,8 @@ impl PatchSession for CvvdpPatchSession<'_> {
     ) -> MetricResult<Self::Output> {
         opts.checkpoint()?;
         reject_maps(opts)?;
-        let rect = to_rect(region);
         let iref = self.reference;
+        let rect = checked_patch_rect(region, (iref.width(), iref.height()))?;
         let display = iref.display();
         let state = &mut self.state;
         let score = with_planes(
@@ -2147,6 +2330,7 @@ impl PatchSession for CvvdpPatchSession<'_> {
             &mut self.patch_buf,
             |planes, dkl| native(state.update_patch_strided_with_dkl(iref, rect, planes, dkl)),
         )?;
+        self.staged_best.clear();
         build_assessment(score)
     }
 
@@ -2159,8 +2343,8 @@ impl PatchSession for CvvdpPatchSession<'_> {
     ) -> MetricResult<()> {
         opts.checkpoint()?;
         reject_maps(opts)?;
-        let rect = to_rect(region);
         let iref = self.reference;
+        let rect = checked_patch_rect(region, (iref.width(), iref.height()))?;
         let display = iref.display();
         let state = &mut self.state;
         let score = with_planes(
@@ -2171,6 +2355,7 @@ impl PatchSession for CvvdpPatchSession<'_> {
             &mut self.patch_buf,
             |planes, dkl| native(state.update_patch_strided_with_dkl(iref, rect, planes, dkl)),
         )?;
+        self.staged_best.clear();
         let eval = ScalarEval { score };
         consumer(&EvaluationRef::new(&eval))
     }
@@ -2186,8 +2371,8 @@ impl PatchSession for CvvdpPatchSession<'_> {
     ) -> MetricResult<PatchDecision> {
         opts.checkpoint()?;
         reject_maps(opts)?;
-        let rect = to_rect(region);
         let iref = self.reference;
+        let rect = checked_patch_rect(region, (iref.width(), iref.height()))?;
         let display = iref.display();
         let state = &mut self.state;
         let cp = &mut self.checkpoint;
@@ -2204,16 +2389,83 @@ impl PatchSession for CvvdpPatchSession<'_> {
             },
         )?;
         let eval = ScalarEval { score };
+        let mut guard = RollbackGuard::new(&mut self.state, &self.checkpoint);
         match decide(&EvaluationRef::new(&eval)) {
-            Ok(PatchDecision::Commit) => Ok(PatchDecision::Commit),
-            Ok(PatchDecision::Rollback) => {
-                self.state.rollback(&self.checkpoint);
-                Ok(PatchDecision::Rollback)
+            Ok(PatchDecision::Commit) => {
+                guard.disarm();
+                self.staged_best.clear();
+                Ok(PatchDecision::Commit)
             }
-            Err(e) => {
-                self.state.rollback(&self.checkpoint);
-                Err(e)
-            }
+            Ok(PatchDecision::Rollback) => Ok(PatchDecision::Rollback),
+            Err(e) => Err(e),
         }
+    }
+
+    fn as_staged(&self) -> Option<&dyn StagedPatchSession<Output = Self::Output>> {
+        Some(self)
+    }
+
+    fn as_staged_mut(&mut self) -> Option<&mut dyn StagedPatchSession<Output = Self::Output>> {
+        Some(self)
+    }
+}
+
+impl StagedPatchSession for CvvdpPatchSession<'_> {
+    fn has_staged(&self) -> bool {
+        self.staged_best.is_active()
+    }
+
+    fn stage_patch(
+        &mut self,
+        region: PixelRect,
+        patch: &FrameView<'_>,
+        opts: EvalOpts<'_>,
+        decide: &mut dyn FnMut(&EvaluationRef<'_>) -> MetricResult<StageDecision>,
+    ) -> MetricResult<StageDecision> {
+        opts.checkpoint()?;
+        reject_maps(opts)?;
+        let iref = self.reference;
+        let rect = checked_patch_rect(region, (iref.width(), iref.height()))?;
+        let display = iref.display();
+        let state = &mut self.state;
+        let cp = &mut self.checkpoint;
+        let score = with_planes(
+            patch,
+            opts,
+            (1, 1),
+            display,
+            &mut self.patch_buf,
+            |planes, dkl| {
+                native(
+                    state.update_patch_checkpointed_strided_with_dkl(iref, rect, planes, cp, dkl),
+                )
+            },
+        )?;
+        let eval = ScalarEval { score };
+        let guard = RollbackGuard::new(&mut self.state, &self.checkpoint);
+        let result = decide(&EvaluationRef::new(&eval));
+        if matches!(result, Ok(StageDecision::KeepAsBest))
+            && guard
+                .state
+                .capture_checkpoint_shape(&self.checkpoint, &mut self.staged_best)
+                .is_err()
+        {
+            return fail(MetricError::new(ErrorKind::Resource).with_metric(FAMILY));
+        }
+        drop(guard);
+        result
+    }
+
+    fn commit_staged(&mut self) -> MetricResult<()> {
+        if !self.staged_best.is_active() {
+            return fail(MetricError::new(ErrorKind::InvalidConfig).with_metric(FAMILY));
+        }
+        self.state.rollback(&self.staged_best);
+        self.staged_best.clear();
+        Ok(())
+    }
+
+    fn discard_staged(&mut self) {
+        self.staged_best.clear();
     }
 }

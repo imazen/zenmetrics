@@ -14,7 +14,7 @@
 #   pub consts/statics                          6
 #   inherent methods                            1
 #   re-exports                                  1
-#   trait roster entries (type × trait)        16
+#   trait roster entries (type × trait)        17
 #   auto-trait-complete types                   4
 #   auto-trait exceptions                       1
 #
@@ -42,7 +42,7 @@ pub fn Cvvdp::score_pixels(&mut self, zenpixels::pixel::view::PixelView<'_>, zen
 ## trait impls (5 types)
 
 zenpsy::Cvvdp: Clone, Copy, Debug, Default, zenpsy_api::metric::Metric, zenpsy_api::metric::PrepareReference
-zenpsy::CvvdpPatchSession<'_>: zenpsy_api::patch::PatchSession
+zenpsy::CvvdpPatchSession<'_>: zenpsy_api::patch::PatchSession, zenpsy_api::patch::StagedPatchSession
 zenpsy::CvvdpSpatial: Clone, Copy, Debug, Default, zenpsy_api::metric::Metric, zenpsy_api::metric::PrepareReference
 zenpsy::PreparedCvvdp: zenpsy_api::metric::WarmReference, zenpsy_api::patch::PreparePatchSession
 zenpsy::PreparedCvvdpSpatial: zenpsy_api::metric::WarmReference
@@ -50,4 +50,4 @@ zenpsy::PreparedCvvdpSpatial: zenpsy_api::metric::WarmReference
 ## auto traits
 
 4 types implement all of: Freeze, RefUnwindSafe, Send, Sync, Unpin, UnwindSafe
-zenpsy::PreparedCvvdpSpatial: !Freeze !RefUnwindSafe !Sync
+zenpsy::PreparedCvvdpSpatial: !Freeze

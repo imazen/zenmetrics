@@ -335,6 +335,49 @@ impl Scratch {
         }
     }
 
+    /// Candidate-only scratch for shared `&self` warm-reference scoring
+    /// (`PreparedCvvdpSpatial::evaluate_shared`), leaving reference buffers empty.
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn new_warm_candidate(width: usize, height: usize, n_levels: usize) -> Self {
+        let n = width * height;
+        Self {
+            dist_a: vec![0.0; n],
+            dist_rg: vec![0.0; n],
+            dist_vy: vec![0.0; n],
+            ref_a: Vec::new(),
+            ref_rg: Vec::new(),
+            ref_vy: Vec::new(),
+            pyr: PyramidScratch::default(),
+            weber_ref: [
+                WeberPyramid::empty(),
+                WeberPyramid::empty(),
+                WeberPyramid::empty(),
+            ],
+            weber_dist: [
+                WeberPyramid::with_capacity(width, height, n_levels),
+                WeberPyramid::with_capacity(width, height, n_levels),
+                WeberPyramid::with_capacity(width, height, n_levels),
+            ],
+            weber_cache_ref: [
+                WeberPyramidCache::default(),
+                WeberPyramidCache::default(),
+                WeberPyramidCache::default(),
+            ],
+            weber_cache_dist: [
+                WeberPyramidCache::with_capacity(width, height, n_levels),
+                WeberPyramidCache::with_capacity(width, height, n_levels),
+                WeberPyramidCache::with_capacity(width, height, n_levels),
+            ],
+            band_ws: Vec::new(),
+            strip_band_ws: None,
+            q_per_ch: Vec::with_capacity(n_levels),
+            diffmap_accum: DiffmapAccum::default(),
+            diffmap_out: Vec::new(),
+            #[cfg(feature = "pixels")]
+            pixel_row_buf: Vec::new(),
+        }
+    }
+
     /// Grow the per-band workspace slot vector to at least `n_levels`
     /// entries. Called by the band loop before parallel dispatch.
     pub(crate) fn ensure_band_ws(&mut self, n_levels: usize) {
@@ -451,6 +494,44 @@ pub(crate) mod plan {
         freqs
             .saturating_add(dkl)
             .saturating_add(weber_ref)
+            .saturating_add(weber_dist)
+            .saturating_add(weber_cache_dist)
+            .saturating_add(q_per_ch)
+    }
+
+    /// Exact candidate-side buffers allocated by `Scratch::new_warm_candidate`
+    /// plus `freqs` clone during `PreparedCvvdpSpatial::evaluate_shared` (and
+    /// reallocated by `evaluate` after `release_scratch`).
+    pub(crate) fn spatial_shared_candidate_bytes(w: usize, h: usize, n_levels: usize) -> u64 {
+        let f32_b = size_of::<f32>() as u64;
+        let band_b = size_of::<Band>() as u64;
+        let vec_b = size_of::<Vec<f32>>() as u64;
+        let q_b = size_of::<[f32; 3]>() as u64;
+        let nl = n_levels as u64;
+        let n0 = (w as u64).saturating_mul(h as u64);
+
+        let mut sum_px = 0u64;
+        let (mut bw, mut bh) = (w, h);
+        for _ in 0..n_levels {
+            sum_px = sum_px.saturating_add((bw as u64).saturating_mul(bh as u64));
+            bw = bw.div_ceil(2);
+            bh = bh.div_ceil(2);
+        }
+
+        let freqs = nl.saturating_mul(f32_b);
+        let dkl = 3u64.saturating_mul(n0).saturating_mul(f32_b);
+        let weber_dist = 3u64
+            .saturating_mul(nl)
+            .saturating_mul(band_b.saturating_add(vec_b))
+            .saturating_add(6u64.saturating_mul(sum_px).saturating_mul(f32_b));
+        let weber_cache_dist = 6u64
+            .saturating_mul(nl)
+            .saturating_mul(band_b)
+            .saturating_add(6u64.saturating_mul(sum_px).saturating_mul(f32_b));
+        let q_per_ch = nl.saturating_mul(q_b);
+
+        freqs
+            .saturating_add(dkl)
             .saturating_add(weber_dist)
             .saturating_add(weber_cache_dist)
             .saturating_add(q_per_ch)

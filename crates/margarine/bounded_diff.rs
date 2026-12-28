@@ -4,6 +4,43 @@ use crate::consts::*;
 use crate::diff;
 use crate::image::{BufferPool, Image3F, ImageF};
 use crate::psycho::PsychoImage;
+use core::cell::Cell;
+
+std::thread_local! {
+    static SERIAL_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Force [`maybe_join`] on the current thread to execute sequentially without
+/// touching Rayon when `serial` is `true`. Panic-safe via RAII drop guard.
+pub(crate) fn with_serial_cap<R>(serial: bool, f: impl FnOnce() -> R) -> R {
+    struct Guard(bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if self.0 {
+                SERIAL_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            }
+        }
+    }
+    if serial {
+        SERIAL_DEPTH.with(|d| d.set(d.get() + 1));
+    }
+    let _guard = Guard(serial);
+    f()
+}
+
+fn maybe_join<A, B, RA, RB>(a: A, b: B) -> (RA, RB)
+where
+    A: FnOnce() -> RA + Send,
+    B: FnOnce() -> RB + Send,
+    RA: Send,
+    RB: Send,
+{
+    if SERIAL_DEPTH.with(|d| d.get() > 0) {
+        (a(), b())
+    } else {
+        diff::maybe_join(a, b)
+    }
+}
 
 pub(crate) fn compute(a: &PsychoImage, b: &PsychoImage, asym: f32, pool: &BufferPool) -> Image3F {
     let channel = |c: usize| {
@@ -75,7 +112,7 @@ pub(crate) fn compute(a: &PsychoImage, b: &PsychoImage, asym: f32, pool: &Buffer
         diff::l2_diff(a.mf.plane(c), b.mf.plane(c), WMUL[3 + c] as f32, &mut out);
         out
     };
-    let (x, y) = diff::maybe_join(|| channel(0), || channel(1));
+    let (x, y) = maybe_join(|| channel(0), || channel(1));
     let mut blue = ImageF::from_pool_dirty(a.width(), a.height(), pool);
     diff::l2_diff_write(a.mf.plane(2), b.mf.plane(2), WMUL[5] as f32, &mut blue);
     Image3F::from_planes(x, y, blue)

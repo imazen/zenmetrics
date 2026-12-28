@@ -18,6 +18,47 @@ use alloc::vec::Vec;
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+#[cfg(feature = "parallel")]
+std::thread_local! {
+    static SERIAL_DEPTH: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+/// Run `f` with Rayon dispatch suppressed on the current thread when `serial`
+/// is `true` (so `max_threads(Some(1))` runs strictly single-threaded without
+/// spawning or initializing Rayon workers). Panic-safe via RAII drop guard.
+#[cfg_attr(not(feature = "zenpsy"), allow(dead_code))]
+#[inline]
+pub(crate) fn with_serial<R>(serial: bool, f: impl FnOnce() -> R) -> R {
+    #[cfg(feature = "parallel")]
+    {
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if self.0 {
+                    SERIAL_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+                }
+            }
+        }
+        if serial {
+            SERIAL_DEPTH.with(|d| d.set(d.get() + 1));
+        }
+        let _guard = Guard(serial);
+        f()
+    }
+    #[cfg(not(feature = "parallel"))]
+    {
+        let _ = serial;
+        f()
+    }
+}
+
+/// Whether Rayon parallel execution is active on the current thread.
+#[cfg(feature = "parallel")]
+#[inline]
+pub(crate) fn is_parallel() -> bool {
+    SERIAL_DEPTH.with(|d| d.get() == 0) && rayon::current_num_threads() > 1
+}
+
 /// Plane samples below which `rayon` dispatch is not worth its
 /// overhead. fast-ssim2 measured ~2× SLOWER when splitting every
 /// small stage at 320×240 (`PAR_MIN_SAMPLES = 1 << 18` there);
@@ -55,7 +96,7 @@ pub(crate) fn band_size(n: usize) -> usize {
 pub(crate) fn collect_bands<T: Send>(nb: usize, f: impl Fn(usize) -> T + Send + Sync) -> Vec<T> {
     #[cfg(feature = "parallel")]
     {
-        if rayon::current_num_threads() <= 1 {
+        if !is_parallel() {
             return (0..nb).map(f).collect();
         }
         (0..nb).into_par_iter().map(f).collect()
@@ -75,7 +116,7 @@ pub(crate) fn join2<A: Send, B: Send>(
 ) -> (A, B) {
     #[cfg(feature = "parallel")]
     {
-        if rayon::current_num_threads() <= 1 {
+        if !is_parallel() {
             return (a(), b());
         }
         rayon::join(a, b)
@@ -99,7 +140,7 @@ pub(crate) fn map_rows(dst: &mut [f32], w: usize, f: impl Fn(usize, &mut [f32]) 
     {
         let n = dst.len();
         let nb = n_bands(n);
-        if nb > 1 && rayon::current_num_threads() > 1 {
+        if nb > 1 && is_parallel() {
             debug_assert!(w > 0 && n.is_multiple_of(w));
             let rows = (n / w).div_ceil(nb);
             use rayon::prelude::*;
@@ -133,7 +174,7 @@ pub(crate) fn map_rows_scratch(
     {
         let n = dst.len();
         let nb = n_bands(n);
-        if nb > 1 && rayon::current_num_threads() > 1 {
+        if nb > 1 && is_parallel() {
             debug_assert!(w > 0 && n.is_multiple_of(w));
             let rows = (n / w).div_ceil(nb);
             dst.par_chunks_mut(rows * w)
@@ -159,7 +200,7 @@ pub(crate) fn map1(dst: &mut [f32], src: &[f32], f: impl Fn(&mut [f32], &[f32]) 
     {
         let n = dst.len();
         let sz = band_size(n);
-        if sz < n && rayon::current_num_threads() > 1 {
+        if sz < n && is_parallel() {
             dst.par_chunks_mut(sz)
                 .zip(src.par_chunks(sz))
                 .for_each(|(d, s)| f(d, s));
@@ -182,7 +223,7 @@ pub(crate) fn map1_3(
     {
         let n = dst.len();
         let sz = band_size(n);
-        if sz < n && rayon::current_num_threads() > 1 {
+        if sz < n && is_parallel() {
             dst.par_chunks_mut(sz)
                 .zip(s0.par_chunks(sz))
                 .zip(s1.par_chunks(sz))
@@ -206,7 +247,7 @@ pub(crate) fn map1_2(
     {
         let n = dst.len();
         let sz = band_size(n);
-        if sz < n && rayon::current_num_threads() > 1 {
+        if sz < n && is_parallel() {
             dst.par_chunks_mut(sz)
                 .zip(s0.par_chunks(sz))
                 .zip(s1.par_chunks(sz))
@@ -230,7 +271,7 @@ pub(crate) fn map2_1(
     {
         let n = d0.len();
         let sz = band_size(n);
-        if sz < n && rayon::current_num_threads() > 1 {
+        if sz < n && is_parallel() {
             d0.par_chunks_mut(sz)
                 .zip(d1.par_chunks_mut(sz))
                 .zip(src.par_chunks(sz))
@@ -256,7 +297,7 @@ pub(crate) fn map2_3(
     {
         let n = d0.len();
         let sz = band_size(n);
-        if sz < n && rayon::current_num_threads() > 1 {
+        if sz < n && is_parallel() {
             d0.par_chunks_mut(sz)
                 .zip(d1.par_chunks_mut(sz))
                 .zip(s0.par_chunks(sz))
@@ -283,7 +324,7 @@ pub(crate) fn map3_base(
     {
         let n = d0.len();
         let sz = band_size(n);
-        if sz < n && rayon::current_num_threads() > 1 {
+        if sz < n && is_parallel() {
             d0.par_chunks_mut(sz)
                 .zip(d1.par_chunks_mut(sz))
                 .zip(d2.par_chunks_mut(sz))
@@ -304,7 +345,7 @@ pub(crate) fn map_base(dst: &mut [f32], f: impl Fn(usize, &mut [f32]) + Send + S
     {
         let n = dst.len();
         let sz = band_size(n);
-        if sz < n && rayon::current_num_threads() > 1 {
+        if sz < n && is_parallel() {
             use rayon::prelude::*;
             dst.par_chunks_mut(sz)
                 .enumerate()
@@ -327,7 +368,7 @@ pub(crate) fn map2_base(
     {
         let n = d0.len();
         let sz = band_size(n);
-        if sz < n && rayon::current_num_threads() > 1 {
+        if sz < n && is_parallel() {
             use rayon::prelude::*;
             d0.par_chunks_mut(sz)
                 .zip(d1.par_chunks_mut(sz))
@@ -353,7 +394,7 @@ pub(crate) fn map4_base(
     {
         let n = d0.len();
         let sz = band_size(n);
-        if sz < n && rayon::current_num_threads() > 1 {
+        if sz < n && is_parallel() {
             use rayon::prelude::*;
             d0.par_chunks_mut(sz)
                 .zip(d1.par_chunks_mut(sz))
@@ -382,7 +423,7 @@ pub(crate) fn map3_rows(
     {
         let n = d0.len();
         let nb = n_bands(n);
-        if nb > 1 && rayon::current_num_threads() > 1 {
+        if nb > 1 && is_parallel() {
             debug_assert!(w > 0 && n.is_multiple_of(w));
             let rows = (n / w).div_ceil(nb);
             use rayon::prelude::*;

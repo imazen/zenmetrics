@@ -1864,6 +1864,27 @@ pub struct Checkpoint {
     score: Option<CvvdpScore>,
 }
 
+#[cfg(feature = "zenpsy")]
+impl Checkpoint {
+    #[inline]
+    pub(crate) fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.active = false;
+        self.bands.clear();
+        self.gauss_data.clear();
+        self.tile_data.clear();
+        self.score = None;
+    }
+
+    pub(crate) fn release(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// Live region-incremental ColorVideoVDP state supporting exact local updates
 /// and bit-exact [`Self::rollback`].
 pub struct IncrementalState {
@@ -2217,6 +2238,91 @@ impl IncrementalState {
         }
         debug_assert_eq!(g_at, checkpoint.gauss_data.len());
         debug_assert_eq!(t_at, checkpoint.tile_data.len());
+    }
+
+    /// Capture the current (post-patch) state along the exact geometry recorded
+    /// in `shape_from` into `dst`, reusing capacities when large enough or
+    /// reserving exact capacity fallibly. Replaying `dst` via [`Self::rollback`]
+    /// commits the staged candidate in place with zero recomputation.
+    #[cfg(feature = "zenpsy")]
+    pub(crate) fn capture_checkpoint_shape(
+        &self,
+        shape_from: &Checkpoint,
+        dst: &mut Checkpoint,
+    ) -> core::result::Result<(), alloc::collections::TryReserveError> {
+        let n_bands = shape_from.bands.len();
+        let n_gauss = shape_from.gauss_data.len();
+        let n_tiles = shape_from.tile_data.len();
+        let reuse = dst.bands.capacity() >= n_bands
+            && dst.gauss_data.capacity() >= n_gauss
+            && dst.tile_data.capacity() >= n_tiles;
+
+        if reuse {
+            dst.bands.clear();
+            dst.gauss_data.clear();
+            dst.tile_data.clear();
+            self.copy_checkpoint_shape(
+                shape_from,
+                &mut dst.bands,
+                &mut dst.gauss_data,
+                &mut dst.tile_data,
+            );
+            dst.score = Some(self.score);
+            dst.active = true;
+            return Ok(());
+        }
+
+        // If `dst` is currently empty, drop old capacities first so peak memory
+        // never holds old + new buffers simultaneously. If `dst` already holds a
+        // live staged candidate, allocate replacements first so OOM preserves it.
+        if !dst.active {
+            dst.bands = Vec::new();
+            dst.gauss_data = Vec::new();
+            dst.tile_data = Vec::new();
+        }
+        let mut new_bands = Vec::new();
+        new_bands.try_reserve_exact(n_bands)?;
+        let mut new_gauss = Vec::new();
+        new_gauss.try_reserve_exact(n_gauss)?;
+        let mut new_tiles = Vec::new();
+        new_tiles.try_reserve_exact(n_tiles)?;
+        self.copy_checkpoint_shape(shape_from, &mut new_bands, &mut new_gauss, &mut new_tiles);
+        dst.bands = new_bands;
+        dst.gauss_data = new_gauss;
+        dst.tile_data = new_tiles;
+        dst.score = Some(self.score);
+        dst.active = true;
+        Ok(())
+    }
+
+    #[cfg(feature = "zenpsy")]
+    fn copy_checkpoint_shape(
+        &self,
+        shape_from: &Checkpoint,
+        bands: &mut Vec<BandUndo>,
+        gauss_data: &mut Vec<f32>,
+        tile_data: &mut Vec<[f64; 3]>,
+    ) {
+        for (k, undo) in shape_from.bands.iter().enumerate() {
+            let level = &self.levels[k];
+            bands.push(BandUndo {
+                gauss_rect: undo.gauss_rect,
+                mask_inval: undo.mask_inval.clone(),
+                tile_rect: undo.tile_rect,
+                band_sum: level.band_sum,
+            });
+            self.save_gauss_rect(k, undo.gauss_rect, gauss_data);
+            if !undo.tile_rect.is_empty() && !level.tiles.is_empty() {
+                let tr = undo.tile_rect;
+                let tw = tr.width();
+                for ty in tr.y0..tr.y1 {
+                    let start = ty * level.tiles_x + tr.x0;
+                    tile_data.extend_from_slice(&level.tiles[start..start + tw]);
+                }
+            }
+        }
+        debug_assert_eq!(gauss_data.len(), shape_from.gauss_data.len());
+        debug_assert_eq!(tile_data.len(), shape_from.tile_data.len());
     }
 
     fn save_gauss_rect(&self, k: usize, r: Rect, out: &mut Vec<f32>) {
@@ -2973,20 +3079,20 @@ pub(crate) mod plan {
         total
     }
 
-    /// Exact peak heap bytes allocated during `probe_patch` / `with_probe_patch` / `try_patch`
-    /// on a fresh `Checkpoint` (simulates exact dirty-rect propagation and `Vec` growth).
-    pub(crate) fn patch_probe_bytes(
+    /// Shared dirty-rect & tile-rect pyramid walk for both `patch_probe_bytes`
+    /// and `staged_checkpoint_bytes` so the two planners cannot drift apart.
+    fn walk_patch_footprint(
         fw: usize,
         fh: usize,
         n_levels: usize,
         rect: Rect,
-        unpack: u64,
-        owned_score_bytes: u64,
-    ) -> u64 {
+        mut on_gauss: impl FnMut(Rect),
+        mut on_tile_rect: impl FnMut(Rect),
+    ) -> bool {
         const MAX_LEVELS: usize = 32;
         let rect0 = rect.clamp(fw, fh);
         if rect0.is_empty() || n_levels == 0 || n_levels > MAX_LEVELS {
-            return unpack.saturating_add(owned_score_bytes);
+            return false;
         }
 
         let mut widths = [0usize; MAX_LEVELS];
@@ -3001,35 +3107,13 @@ pub(crate) mod plan {
 
         let mut dirty_rects = [Rect::new(0, 0, 0, 0); MAX_LEVELS];
         dirty_rects[0] = rect0;
-
-        let mut gauss_cap = 0usize;
-        let mut gauss_len = 0usize;
-        let sim_save_gauss = |r: Rect, cap: &mut usize, len: &mut usize| {
-            if r.is_empty() {
-                return;
-            }
-            let gw = r.width();
-            let rows = r.height();
-            for _ in 0..3 {
-                for _ in 0..rows {
-                    vec_extend_sim(cap, len, gw, size_of::<f32>());
-                }
-            }
-        };
-
-        // Level 0 saved before propagate()
-        sim_save_gauss(rect0, &mut gauss_cap, &mut gauss_len);
-
-        // Levels 1..n_levels saved in Step 1 of propagate()
+        on_gauss(rect0);
         for k in 1..n_levels {
             let dr = reduce_footprint(dirty_rects[k - 1], widths[k], heights[k]);
-            sim_save_gauss(dr, &mut gauss_cap, &mut gauss_len);
+            on_gauss(dr);
             dirty_rects[k] = dr;
         }
 
-        // Tile snapshots saved in Step 2 of propagate()
-        let mut tile_cap = 0usize;
-        let mut tile_len = 0usize;
         for k in 0..n_levels.saturating_sub(1) {
             let (bw, bh) = (widths[k], heights[k]);
             let c_rect = dirty_rects[k].union(expand_footprint(dirty_rects[k + 1], bw, bh));
@@ -3042,11 +3126,51 @@ pub(crate) mod plan {
             } else {
                 Rect::full(bw, bh)
             };
-            let tile_rect = dirty_pool.tile_indices();
-            let tw = tile_rect.width();
-            for _ in tile_rect.y0..tile_rect.y1 {
-                vec_extend_sim(&mut tile_cap, &mut tile_len, tw, size_of::<[f64; 3]>());
-            }
+            on_tile_rect(dirty_pool.tile_indices());
+        }
+        true
+    }
+
+    /// Exact peak heap bytes allocated during `probe_patch` / `with_probe_patch` / `try_patch`
+    /// on a fresh `Checkpoint` (simulates exact dirty-rect propagation and `Vec` growth).
+    pub(crate) fn patch_probe_bytes(
+        fw: usize,
+        fh: usize,
+        n_levels: usize,
+        rect: Rect,
+        unpack: u64,
+        owned_score_bytes: u64,
+    ) -> u64 {
+        let mut gauss_cap = 0usize;
+        let mut gauss_len = 0usize;
+        let mut tile_cap = 0usize;
+        let mut tile_len = 0usize;
+
+        let active = walk_patch_footprint(
+            fw,
+            fh,
+            n_levels,
+            rect,
+            |r| {
+                if !r.is_empty() {
+                    let gw = r.width();
+                    let rows = r.height();
+                    for _ in 0..3 {
+                        for _ in 0..rows {
+                            vec_extend_sim(&mut gauss_cap, &mut gauss_len, gw, size_of::<f32>());
+                        }
+                    }
+                }
+            },
+            |tr| {
+                let tw = tr.width();
+                for _ in tr.y0..tr.y1 {
+                    vec_extend_sim(&mut tile_cap, &mut tile_len, tw, size_of::<[f64; 3]>());
+                }
+            },
+        );
+        if !active {
+            return unpack.saturating_add(owned_score_bytes);
         }
 
         let bands_bytes = (vec_push_cap(n_levels, size_of::<BandUndo>()) as u64)
@@ -3059,6 +3183,38 @@ pub(crate) mod plan {
             .saturating_add(gauss_bytes)
             .saturating_add(tile_bytes)
             .saturating_add(owned_score_bytes)
+    }
+
+    /// Exact bytes for a `staged_best` checkpoint reserved via `try_reserve_exact`.
+    pub(crate) fn staged_checkpoint_bytes(
+        fw: usize,
+        fh: usize,
+        n_levels: usize,
+        rect: Rect,
+    ) -> u64 {
+        let mut gauss_len = 0usize;
+        let mut tile_len = 0usize;
+        let active = walk_patch_footprint(
+            fw,
+            fh,
+            n_levels,
+            rect,
+            |r| {
+                gauss_len += r.width() * r.height() * 3;
+            },
+            |tr| {
+                tile_len += tr.width() * tr.height();
+            },
+        );
+        if !active {
+            return 0;
+        }
+        let bands_bytes = (n_levels as u64).saturating_mul(size_of::<BandUndo>() as u64);
+        let gauss_bytes = (gauss_len as u64).saturating_mul(size_of::<f32>() as u64);
+        let tile_bytes = (tile_len as u64).saturating_mul(size_of::<[f64; 3]>() as u64);
+        bands_bytes
+            .saturating_add(gauss_bytes)
+            .saturating_add(tile_bytes)
     }
 }
 

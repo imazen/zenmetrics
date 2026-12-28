@@ -6,6 +6,18 @@ All notable changes to `margarine` are documented here.
 
 ### QUEUED BREAKING CHANGES
 
+## [0.1.1] - Unreleased
+
+### Added
+- Upgrade optional `zenpsy-api` dependency and `zenpsy-testkit` dev-dependency to `0.1.3`.
+- Honor `EvalOpts::with_max_threads(Some(n))` (running strictly single-threaded without starting Rayon workers so any thread ceiling `n >= 1` is respected) across `MargarineMetric`, `PreparedMargarine`, `MargarineRegion`, and resource planning.
+- Implement `Metric::preferred_input_format() -> InputFormatPreference::LinearRgbF32Planar` on `MargarineMetric`.
+- Implement `WarmReference::evaluate_shared(&self)` on `PreparedMargarine` and `MargarineRegion` for concurrent read-only evaluation against a shared prepared reference.
+- Support full SDR Display P3 and BT.2020 (`RGB8`/`RGB16`/`RGBF32` sRGB and linear) inputs, `MapRequest::NamedSet`, `skip_scores` map-only evaluation, and closed-form pre-allocation resource planning in the `zenpsy` adapter (`#134`, `#135`).
+
+### Changed
+- Bound native worker and allocator residency in resource plans (`context_init` and parallel upper bounds).
+
 ## [0.1.0] - 2026-12-10
 
 ### Added

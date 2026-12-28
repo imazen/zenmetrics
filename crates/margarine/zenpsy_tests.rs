@@ -4,8 +4,9 @@ use how_far::{AsStopReason, Pulse, Report, Stop, StopReason};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use zenpsy_testkit::{
     MetricProfile, assert_conformance, check_erased_resource_plan, check_map_semantics,
-    check_metric, check_prepared, check_prepared_resource_plan, check_region_resource_plan,
-    check_regions, check_resource_plan, pulse,
+    check_max_threads_one, check_metric, check_prepare_region, check_prepared,
+    check_prepared_resource_plan, check_region_resource_plan, check_regions, check_resource_plan,
+    pulse,
 };
 fn packed(data: &[u8], w: usize, h: usize) -> FrameView<'_> {
     FrameView::Packed(PixelView::new(data, w as u32, h as u32, w * 3, &formats::RGB8_SRGB).unwrap())
@@ -184,7 +185,7 @@ fn profile() -> MetricProfile {
         .with_inputs(true, true, true)
         .with_primary_map(Some("diffmap"))
         .with_scalar_keys(&["max", "p1", "p2", "p3", "p6"])
-        .with_max_threads(Some(!cfg!(feature = "rayon")))
+        .with_max_threads(Some(true))
         .with_deterministic(true)
         .with_sample_size((128, 96))
         .with_regions(vec![
@@ -200,11 +201,17 @@ fn profile() -> MetricProfile {
 #[test]
 fn shared_metric_preparation_and_region_contracts() {
     let mut metric = MargarineMetric::default();
+    assert_eq!(
+        metric.preferred_input_format(),
+        InputFormatPreference::LinearRgbF32Planar
+    );
     let p = profile();
     assert_conformance(check_metric(&mut metric, &p));
+    assert_conformance(check_max_threads_one(&mut metric, &p));
     assert_conformance(check_map_semantics(&mut metric, &p));
     assert_conformance(check_prepared(&mut metric, &p));
     assert_conformance(check_regions(&metric, &p));
+    assert_conformance(check_prepare_region(&metric, &p));
     assert_conformance(check_resource_plan(&metric, &p));
     assert_conformance(check_prepared_resource_plan(&metric, &p));
     assert_conformance(check_region_resource_plan(&metric, &p));
@@ -887,7 +894,13 @@ fn margarine_sdr_wide_gamut_and_rgb16_match_zenpixels_convert_and_fail_closed() 
         ("p3", Primaries::DisplayP3),
         ("bt2020", Primaries::Bt2020),
     ] {
-        let cs_srgb = ColorSpace::rgb(prim, Transfer::Srgb, SignalRange::Full, AlphaMode::None, None);
+        let cs_srgb = ColorSpace::rgb(
+            prim,
+            Transfer::Srgb,
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        );
         let cs_lin = ColorSpace::rgb(
             prim,
             Transfer::Linear,
@@ -902,19 +915,42 @@ fn margarine_sdr_wide_gamut_and_rgb16_match_zenpixels_convert_and_fail_closed() 
 
         let rb8 = PixelBuf::from_bytes(r8.clone(), w as u32, h as u32, f_u8.clone()).unwrap();
         let db8 = PixelBuf::from_bytes(d8.clone(), w as u32, h as u32, f_u8).unwrap();
-        assert_oracle_parity(&mut metric, &format!("{pname}_rgb8"), &rb8.as_view(), &db8.as_view());
+        assert_oracle_parity(
+            &mut metric,
+            &format!("{pname}_rgb8"),
+            &rb8.as_view(),
+            &db8.as_view(),
+        );
 
-        let rb16 = PixelBuf::from_bytes(u16_bytes(&r16), w as u32, h as u32, f_u16.clone()).unwrap();
+        let rb16 =
+            PixelBuf::from_bytes(u16_bytes(&r16), w as u32, h as u32, f_u16.clone()).unwrap();
         let db16 = PixelBuf::from_bytes(u16_bytes(&d16), w as u32, h as u32, f_u16).unwrap();
-        assert_oracle_parity(&mut metric, &format!("{pname}_rgb16"), &rb16.as_view(), &db16.as_view());
+        assert_oracle_parity(
+            &mut metric,
+            &format!("{pname}_rgb16"),
+            &rb16.as_view(),
+            &db16.as_view(),
+        );
 
-        let rbs = PixelBuf::from_bytes(f32_bytes(&rf32), w as u32, h as u32, f_f32s.clone()).unwrap();
+        let rbs =
+            PixelBuf::from_bytes(f32_bytes(&rf32), w as u32, h as u32, f_f32s.clone()).unwrap();
         let dbs = PixelBuf::from_bytes(f32_bytes(&df32), w as u32, h as u32, f_f32s).unwrap();
-        assert_oracle_parity(&mut metric, &format!("{pname}_rgbf32_srgb"), &rbs.as_view(), &dbs.as_view());
+        assert_oracle_parity(
+            &mut metric,
+            &format!("{pname}_rgbf32_srgb"),
+            &rbs.as_view(),
+            &dbs.as_view(),
+        );
 
-        let rbl = PixelBuf::from_bytes(f32_bytes(&rf32), w as u32, h as u32, f_f32l.clone()).unwrap();
+        let rbl =
+            PixelBuf::from_bytes(f32_bytes(&rf32), w as u32, h as u32, f_f32l.clone()).unwrap();
         let dbl = PixelBuf::from_bytes(f32_bytes(&df32), w as u32, h as u32, f_f32l).unwrap();
-        assert_oracle_parity(&mut metric, &format!("{pname}_rgbf32_lin"), &rbl.as_view(), &dbl.as_view());
+        assert_oracle_parity(
+            &mut metric,
+            &format!("{pname}_rgbf32_lin"),
+            &rbl.as_view(),
+            &dbl.as_view(),
+        );
 
         // Strided planar F32 Linear matches packed RGBF32 Linear bit-for-bit.
         let r_ps = to_planes(&rf32);
@@ -966,7 +1002,11 @@ fn margarine_sdr_wide_gamut_and_rgb16_match_zenpixels_convert_and_fail_closed() 
         )
         .unwrap();
         let planar_out = api::score(&mut metric, &r_pf, &d_pf, EvalOpts::new()).unwrap();
-        assert_eq!(values(&planar_out), values(&packed_out), "{pname} planar vs packed");
+        assert_eq!(
+            values(&planar_out),
+            values(&packed_out),
+            "{pname} planar vs packed"
+        );
     }
 
     // Wide-gamut Display P3 must NOT silently relabel as BT.709.
@@ -1023,7 +1063,8 @@ fn margarine_sdr_wide_gamut_and_rgb16_match_zenpixels_convert_and_fail_closed() 
         None,
     );
     let f_2020_lin = PixelFormat::new(SampleLayout::RGBF32, bt2020_lin.clone()).unwrap();
-    let ok_2020 = PixelBuf::from_bytes(f32_bytes(&rf32), w as u32, h as u32, f_2020_lin.clone()).unwrap();
+    let ok_2020 =
+        PixelBuf::from_bytes(f32_bytes(&rf32), w as u32, h as u32, f_2020_lin.clone()).unwrap();
     let ov_2020 = PixelBuf::from_bytes(f32_bytes(&ov), w as u32, h as u32, f_2020_lin).unwrap();
     assert_eq!(
         kind(api::score(
@@ -1097,7 +1138,13 @@ fn margarine_sdr_wide_gamut_and_rgb16_match_zenpixels_convert_and_fail_closed() 
     };
     let pq = mk_buf(
         SampleLayout::RGB16,
-        ColorSpace::rgb(Primaries::Bt2020, Transfer::Pq, SignalRange::Full, AlphaMode::None, None),
+        ColorSpace::rgb(
+            Primaries::Bt2020,
+            Transfer::Pq,
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        ),
     );
     let hlg = mk_buf(
         SampleLayout::RGB16,
@@ -1164,4 +1211,179 @@ fn margarine_sdr_wide_gamut_and_rgb16_match_zenpixels_convert_and_fail_closed() 
     ] {
         assert_unsupported(&mut metric, &FrameView::Packed(buf.as_view()), label);
     }
+}
+
+#[test]
+fn margarine_max_threads_one_and_evaluate_shared_match_default() {
+    use core::num::NonZeroUsize;
+
+    let (w, h) = (96usize, 64usize);
+    let (_, pa) = crate::rdo::tests::fixture(w, h, 0);
+    let (_, pb) = crate::rdo::tests::fixture(w, h, 1);
+    let (_, pc) = crate::rdo::tests::fixture(w, h, 2);
+    let fa = planar(&pa, w, h, [w; 3]);
+    let fb = planar(&pb, w, h, [w; 3]);
+    let fc = planar(&pc, w, h, [w; 3]);
+
+    let metric = MargarineMetric::default();
+    let mut prep = metric.warm_reference(&fa, EvalOpts::new()).unwrap();
+    let default_eval = prep
+        .evaluate(&fb, EvalOpts::new().with_map("diffmap"))
+        .unwrap();
+    let serial_opts = EvalOpts::new()
+        .with_map("diffmap")
+        .with_max_threads(NonZeroUsize::MIN);
+    let serial_eval = prep.evaluate(&fb, serial_opts).unwrap();
+
+    for (a, b) in default_eval.scores().zip(serial_eval.scores()) {
+        assert_eq!(a.spec.key(), b.spec.key());
+        assert_eq!(a.value.to_bits(), b.value.to_bits());
+    }
+    let dm_a = default_eval.map("diffmap").unwrap();
+    let dm_b = serial_eval.map("diffmap").unwrap();
+    for y in 0..h as u32 {
+        assert_eq!(dm_a.f32_row(y).unwrap(), dm_b.f32_row(y).unwrap());
+    }
+
+    // Resource plan with max_threads=1 or max_threads=2 reports 1 scaling thread
+    // and serial context_init (never starting the global Rayon pool).
+    for limit in [1usize, 2] {
+        let q = ResourceQuery::new(FrameSpec::from_frame(&fa))
+            .with_max_threads(NonZeroUsize::new(limit).unwrap());
+        let p = metric.plan_resources(&q).unwrap();
+        assert_eq!(p.max_scaling_threads(), 1);
+        assert_eq!(p.context_init().host().estimate_bytes(), Some(0));
+    }
+
+    // Concurrent evaluate_shared on PreparedMargarine and MargarineRegion matches exclusive.
+    let exp_b = prep
+        .evaluate(&fb, EvalOpts::new())
+        .unwrap()
+        .primary_score()
+        .unwrap()
+        .value
+        .to_bits();
+    let exp_c = prep
+        .evaluate(&fc, EvalOpts::new())
+        .unwrap()
+        .primary_score()
+        .unwrap()
+        .value
+        .to_bits();
+    let tile = PixelRect::new(2, 4, 17, 19);
+    let mut reg = prep.warm_region(tile, EvalOpts::new()).unwrap();
+    let fb_crop = fb.crop(tile).unwrap();
+    let fc_crop = fc.crop(tile).unwrap();
+    let exp_rb = reg
+        .evaluate(&fb_crop, EvalOpts::new())
+        .unwrap()
+        .primary_score()
+        .unwrap()
+        .value
+        .to_bits();
+    let exp_rc = reg
+        .evaluate(&fc_crop, EvalOpts::new())
+        .unwrap()
+        .primary_score()
+        .unwrap()
+        .value
+        .to_bits();
+
+    std::thread::scope(|scope| {
+        let p_ref = &prep;
+        let r_ref = &reg;
+        let h1 = scope.spawn(move || {
+            let s = p_ref
+                .evaluate_shared(&fb, EvalOpts::new().with_max_threads(NonZeroUsize::MIN))
+                .unwrap()
+                .primary_score()
+                .unwrap()
+                .value
+                .to_bits();
+            let rs = r_ref
+                .evaluate_shared(
+                    &fb_crop,
+                    EvalOpts::new().with_max_threads(NonZeroUsize::MIN),
+                )
+                .unwrap()
+                .primary_score()
+                .unwrap()
+                .value
+                .to_bits();
+            (s, rs)
+        });
+        let h2 = scope.spawn(move || {
+            let s = p_ref
+                .evaluate_shared(&fc, EvalOpts::new())
+                .unwrap()
+                .primary_score()
+                .unwrap()
+                .value
+                .to_bits();
+            let rs = r_ref
+                .evaluate_shared(&fc_crop, EvalOpts::new())
+                .unwrap()
+                .primary_score()
+                .unwrap()
+                .value
+                .to_bits();
+            (s, rs)
+        });
+        assert_eq!(h1.join().unwrap(), (exp_b, exp_rb));
+        assert_eq!(h2.join().unwrap(), (exp_c, exp_rc));
+    });
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn margarine_max_threads_two_never_spawns_extra_workers() {
+    use core::num::NonZeroUsize;
+    const CHILD_ENV: &str = "MARGARINE_MAX_THREADS_2_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let read_threads = || -> usize {
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find_map(|l| l.strip_prefix("Threads:"))
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap()
+        };
+        let (w, h) = (256usize, 256usize);
+        let pa: [Vec<f32>; 3] = core::array::from_fn(|c| vec![0.2 + c as f32 * 0.05; w * h]);
+        let pb: [Vec<f32>; 3] = core::array::from_fn(|c| vec![0.3 + c as f32 * 0.05; w * h]);
+        let fa = planar(&pa, w, h, [w; 3]);
+        let fb = planar(&pb, w, h, [w; 3]);
+        let before = read_threads();
+        let mut metric = MargarineMetric::default();
+        let opts = EvalOpts::new().with_max_threads(NonZeroUsize::new(2).unwrap());
+        let out = metric.evaluate(&fa, &fb, opts).unwrap();
+        assert!(out.primary_score().unwrap().value.is_finite());
+        let after = read_threads();
+        assert_eq!(
+            after,
+            before,
+            "MargarineMetric with max_threads(2) spawned {} extra thread(s) (before={before}, after={after})",
+            after.saturating_sub(before)
+        );
+        return;
+    }
+    let exe = std::env::current_exe().unwrap();
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "zenpsy::tests::margarine_max_threads_two_never_spawns_extra_workers",
+            "--test-threads=1",
+        ])
+        .env_remove("RAYON_NUM_THREADS")
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child process failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
