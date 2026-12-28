@@ -98,7 +98,7 @@ fn occupancy(values: &[f64], lo: f64, hi: f64) -> (f64, f64) {
 
 fn ratio(numerator: f64, denominator: f64) -> Option<f64> {
     (denominator > 0.0)
-        .then(|| numerator / denominator)
+        .then_some(numerator / denominator)
         .filter(|v| v.is_finite())
 }
 
