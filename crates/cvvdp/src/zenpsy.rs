@@ -456,11 +456,7 @@ fn validate_cvvdp_spec(
 }
 
 #[inline]
-fn validate_frame_geometry(
-    frame: &FrameView<'_>,
-    opts: EvalOpts<'_>,
-    min_size: (u32, u32),
-) -> MetricResult<(u32, u32)> {
+fn validate_frame_geometry(frame: &FrameView<'_>, opts: EvalOpts<'_>) -> MetricResult<(u32, u32)> {
     opts.checkpoint()?;
     let (w, h) = frame.size();
     if w == 0 || h == 0 {
@@ -483,9 +479,6 @@ fn validate_frame_geometry(
     if !identity {
         return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
     }
-    if w < min_size.0 || h < min_size.1 {
-        return fail(MetricError::new(ErrorKind::TooSmall).with_metric(FAMILY));
-    }
     Ok((w, h))
 }
 
@@ -495,15 +488,15 @@ fn classify_frame(
     min_size: (u32, u32),
     display: DisplayModel,
 ) -> MetricResult<AdmittedSpec> {
-    let (w, h) = validate_frame_geometry(frame, opts, min_size)?;
+    let (w, h) = validate_frame_geometry(frame, opts)?;
     let has_hdr = !frame.hdr().is_empty();
-    match frame {
+    let admitted = match frame {
         FrameView::Packed(p) => classify_layout(
             &FrameLayoutSpec::Packed(p.format().clone()),
             p.orientation(),
             has_hdr,
             display,
-        ),
+        )?,
         FrameView::Planar(p) => {
             if p.planes().len() != 3
                 || p.matrix_coefficients().is_some()
@@ -550,14 +543,18 @@ fn classify_frame(
             if !ok {
                 return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY));
             }
-            Ok(AdmittedSpec {
+            AdmittedSpec {
                 mode: DecodeMode::LinearPlanar,
                 dkl: dkl_relative(display, cp),
                 zero_copy_planar: true,
-            })
+            }
         }
-        _ => fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY)),
+        _ => return fail(MetricError::new(ErrorKind::UnsupportedInput).with_metric(FAMILY)),
+    };
+    if w < min_size.0 || h < min_size.1 {
+        return fail(MetricError::new(ErrorKind::TooSmall).with_metric(FAMILY));
     }
+    Ok(admitted)
 }
 
 #[inline]
@@ -570,6 +567,16 @@ fn read_f32_ne(b: &[u8], off: usize) -> f32 {
     f32::from_ne_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
+#[inline]
+fn linear_max_abs(dkl: DklInput) -> f32 {
+    f32::MAX / (dkl.scale.abs().max(1.0) * 8.0)
+}
+
+#[inline]
+fn all_linear_dkl_safe(slice: &[f32], max_abs: f32) -> bool {
+    all_finite(slice) && slice.iter().all(|v| v.abs() <= max_abs)
+}
+
 fn extract_into_scratch<'a>(
     frame: &FrameView<'a>,
     opts: EvalOpts<'_>,
@@ -580,6 +587,7 @@ fn extract_into_scratch<'a>(
     let admitted = classify_frame(frame, opts, min_size, display)?;
     let (w, h) = frame.size();
     let (w, h) = (w as usize, h as usize);
+    let max_lin = linear_max_abs(admitted.dkl);
     if admitted.mode == DecodeMode::LinearPlanar
         && let FrameView::Planar(p) = frame
     {
@@ -594,7 +602,7 @@ fn extract_into_scratch<'a>(
                     if y & 63 == 0 {
                         opts.checkpoint()?;
                     }
-                    if !all_finite(g.row(y)) {
+                    if !all_linear_dkl_safe(g.row(y), max_lin) {
                         return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
                     }
                 }
@@ -673,7 +681,11 @@ fn extract_into_scratch<'a>(
                     let r = read_f32_ne(px, 0);
                     let g = read_f32_ne(px, 4);
                     let b = read_f32_ne(px, 8);
-                    if !(r.is_finite() && g.is_finite() && b.is_finite()) {
+                    if !(r.is_finite() && g.is_finite() && b.is_finite())
+                        || r.abs() > max_lin
+                        || g.abs() > max_lin
+                        || b.abs() > max_lin
+                    {
                         return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
                     }
                     scratch[0].push(r);
@@ -739,6 +751,9 @@ fn extract_into_scratch<'a>(
                         b.clamp(0.0, 1.0),
                         display,
                     );
+                    if !(lr.is_finite() && lg.is_finite() && lb.is_finite()) {
+                        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+                    }
                     scratch[0].push(lr);
                     scratch[1].push(lg);
                     scratch[2].push(lb);
@@ -796,7 +811,15 @@ fn extract_into_scratch<'a>(
                     if !(r.is_finite() && g.is_finite() && b.is_finite()) {
                         return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
                     }
-                    let (lr, lg, lb) = encoded_to_cd_m2(r, g, b, display);
+                    let (lr, lg, lb) = encoded_to_cd_m2(
+                        r.clamp(0.0, 1.0),
+                        g.clamp(0.0, 1.0),
+                        b.clamp(0.0, 1.0),
+                        display,
+                    );
+                    if !(lr.is_finite() && lg.is_finite() && lb.is_finite()) {
+                        return fail(MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY));
+                    }
                     scratch[0].push(lr);
                     scratch[1].push(lg);
                     scratch[2].push(lb);
@@ -812,7 +835,7 @@ fn extract_into_scratch<'a>(
                             opts.checkpoint()?;
                         }
                         let row = grid.row(y);
-                        if !all_finite(row) {
+                        if !all_linear_dkl_safe(row, max_lin) {
                             return fail(
                                 MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY),
                             );
@@ -827,7 +850,7 @@ fn extract_into_scratch<'a>(
                         let row = ps[c].row(y);
                         for chunk in row.as_chunks::<4>().0.iter().take(w) {
                             let v = read_f32_ne(chunk, 0);
-                            if !v.is_finite() {
+                            if !v.is_finite() || v.abs() > max_lin {
                                 return fail(
                                     MetricError::new(ErrorKind::InvalidInput).with_metric(FAMILY),
                                 );

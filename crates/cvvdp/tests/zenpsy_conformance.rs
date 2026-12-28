@@ -1790,4 +1790,106 @@ fn cvvdp_zenpsy_hdr_p3_and_rgb16_match_native_and_fail_closed() {
             ErrorKind::InvalidInput
         );
     }
+
+    // Precedence consistency: sub-8x8 unsupported formats return UnsupportedInput
+    // in both plan_score and score (never TooSmall on execute vs UnsupportedInput on plan).
+    let tiny_pq = PixelBuf::new(
+        4,
+        4,
+        PixelFormat::new(
+            SampleLayout::RGB16,
+            ColorSpace::rgb(
+                Primaries::Bt2020,
+                Transfer::Pq,
+                SignalRange::Full,
+                AlphaMode::None,
+                None,
+            ),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let tiny_pq_fv = FrameView::from(tiny_pq.as_view());
+    assert_eq!(
+        plan_score(
+            &sdr_metric,
+            &ResourceQuery::new(FrameSpec::from_frame(&tiny_pq_fv))
+        )
+        .err()
+        .unwrap()
+        .error()
+        .kind(),
+        ErrorKind::UnsupportedInput
+    );
+    assert_eq!(
+        score(&mut sdr_metric, &tiny_pq_fv, &tiny_pq_fv, EvalOpts::new())
+            .err()
+            .unwrap()
+            .error()
+            .kind(),
+        ErrorKind::UnsupportedInput
+    );
+
+    // Finite linear overflow (which would overflow scale * v + bias to +inf) fails InvalidInput.
+    let mut overflow_lin = rf32_pq.clone();
+    overflow_lin[2] = 3.0e38;
+    let ov_lin_buf = PixelBuf::from_bytes(
+        f32_bytes(&overflow_lin),
+        w,
+        h,
+        PixelFormat::new(SampleLayout::RGBF32, ColorSpace::LINEAR_SRGB).unwrap(),
+    )
+    .unwrap();
+    let ok_lin_buf = PixelBuf::from_bytes(
+        f32_bytes(&rf32_pq),
+        w,
+        h,
+        PixelFormat::new(SampleLayout::RGBF32, ColorSpace::LINEAR_SRGB).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        score(
+            &mut lin_metric,
+            &FrameView::from(ok_lin_buf.as_view()),
+            &FrameView::from(ov_lin_buf.as_view()),
+            EvalOpts::new(),
+        )
+        .err()
+        .unwrap()
+        .error()
+        .kind(),
+        ErrorKind::InvalidInput
+    );
+
+    // Out-of-range finite PQ/HLG f32 clamps cleanly without NaN.
+    let mut oor = rf32_pq.clone();
+    oor[0] = -0.25;
+    oor[1] = 1.5;
+    let oor_hlg_fmt = PixelFormat::new(
+        SampleLayout::RGBF32,
+        ColorSpace::rgb(
+            Primaries::Bt2020,
+            Transfer::Hlg(HlgMode::Scene),
+            SignalRange::Full,
+            AlphaMode::None,
+            None,
+        ),
+    )
+    .unwrap();
+    let oor_hlg = PixelBuf::from_bytes(f32_bytes(&oor), w, h, oor_hlg_fmt.clone()).unwrap();
+    let ok_hlg = PixelBuf::from_bytes(f32_bytes(&rf32_pq), w, h, oor_hlg_fmt).unwrap();
+    let oor_jod = score(
+        &mut hlg_metric,
+        &FrameView::from(ok_hlg.as_view()),
+        &FrameView::from(oor_hlg.as_view()),
+        EvalOpts::new(),
+    )
+    .unwrap()
+    .primary_score()
+    .unwrap()
+    .value;
+    assert!(
+        oor_jod.is_finite(),
+        "out-of-range HLG f32 gave non-finite {oor_jod}"
+    );
 }
