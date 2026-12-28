@@ -1652,7 +1652,7 @@ impl WarmReference for PreparedCvvdpSpatial {
             &[]
         };
         let eval = SpatialBorrowedEval {
-            jod: (!skip_scores).then(|| f64::from(score)),
+            jod: (!skip_scores).then_some(f64::from(score)),
             map,
             size: candidate.size(),
         };
