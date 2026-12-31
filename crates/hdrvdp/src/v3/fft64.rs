@@ -1875,36 +1875,45 @@ impl Plan2 {
     }
 }
 
-/// Shared `(width, height) → Plan2` pool. A plan carries twiddle tables
-/// plus ~5·w·h of batch/scratch lanes, so rebuilding per call is a real
-/// fixed cost in `conv_fft_pad`. A per-thread cache would hoard a full
-/// shape set on every rayon worker under `parallel`; the pool instead
-/// retains what the workload actually needs concurrently — one plan per
-/// in-flight call per shape. Plans are a pure function of the dims —
-/// reuse is bit-identical (`reused_2d_plans_*` tests).
-static PLAN2_POOL: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<(usize, usize), Vec<Plan2>>>,
-> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+/// Shared `(width, height) → Plan2` pool with a bounded global capacity across
+/// all shapes (MRU-ordered, evicting least-recently-used shapes when full).
+///
+/// A plan carries twiddle tables plus ~5·w·h of batch/scratch lanes, so
+/// rebuilding per call is a real fixed cost in `conv_fft_pad`. A per-thread
+/// cache would hoard a full shape set on every rayon worker under `parallel`,
+/// while an unbounded `HashMap<(usize, usize), Vec<Plan2>>` leaks ~70 MB per
+/// distinct image resolution on varied-size workloads. Capping total retained
+/// plans across all shapes preserves full concurrency on active shapes while
+/// bounding peak cache memory. Plans are a pure function of the dims — reuse
+/// is bit-identical (`reused_2d_plans_*` tests).
+const PLAN2_POOL_CAP: usize = if cfg!(feature = "parallel") { 32 } else { 4 };
+type Plan2PoolEntry = ((usize, usize), Plan2);
+
+static PLAN2_POOL: std::sync::LazyLock<std::sync::Mutex<Vec<Plan2PoolEntry>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Vec::new()));
 
 /// Run `f` on a pooled plan for `width × height`, constructing it on
 /// first use.
 fn with_plan2<R>(width: usize, height: usize, f: impl FnOnce(&mut Plan2) -> R) -> R {
+    let shape = (width, height);
     let mut plan = {
-        let mut g = PLAN2_POOL.lock().unwrap_or_else(|e| e.into_inner());
-        g.get_mut(&(width, height))
-            .and_then(Vec::pop)
+        let mut g = PLAN2_POOL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        g.iter()
+            .rposition(|&(s, _)| s == shape)
+            .map(|idx| g.remove(idx).1)
             .unwrap_or_else(|| Plan2::new(width, height))
     };
     let r = f(&mut plan);
     {
-        let mut g = PLAN2_POOL.lock().unwrap_or_else(|e| e.into_inner());
-        let v = g.entry((width, height)).or_default();
-        // Retain enough instances to cover steady-state concurrency —
-        // too few and tasks thrash `Plan2::new` (~70 MB + twiddle build).
-        let keep = if cfg!(feature = "parallel") { 32 } else { 4 };
-        if v.len() < keep {
-            v.push(plan);
+        let mut g = PLAN2_POOL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if g.len() >= PLAN2_POOL_CAP {
+            g.remove(0);
         }
+        g.push((shape, plan));
     }
     r
 }
@@ -2157,5 +2166,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn plan2_pool_is_globally_bounded_across_distinct_shapes() {
+        for i in 0..(PLAN2_POOL_CAP + 12) {
+            let w = 8 + i;
+            let h = 8 + (i % 5);
+            with_plan2(w, h, |_| {});
+        }
+        let len = PLAN2_POOL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len();
+        assert!(
+            len <= PLAN2_POOL_CAP,
+            "PLAN2_POOL grew to {len} entries, exceeding global cap {PLAN2_POOL_CAP}"
+        );
     }
 }
